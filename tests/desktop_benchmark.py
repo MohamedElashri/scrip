@@ -15,6 +15,7 @@ import tempfile
 import time
 
 import gi
+from PIL import ImageGrab
 
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
@@ -151,17 +152,18 @@ def page_image(app):
         return None
     x = rect.x + rect.width * 3 // 5
     y = rect.y + rect.height // 7
-    geometry = f"{rect.width * 3 // 8}x{rect.height * 3 // 4}+{x}+{y}"
-    pixels = subprocess.check_output(["import", "-window", "root", "-crop", geometry, "rgb:-"])
+    bounds = (x, y, x + rect.width * 3 // 8, y + rect.height * 3 // 4)
+    pixels = ImageGrab.grab(bounds, xdisplay=os.environ["DISPLAY"]).tobytes()
     return hashlib.sha256(pixels).digest()
 
 
-def run(binary, directory, kind, edits):
+def run(binary, directory, kind, edits, chapter_dwell_ms):
     root, target = project(directory / kind, kind)
     env = dict(os.environ, GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi",
                GDK_DEBUG="no-portals",
                GTK_USE_PORTAL="0", GIO_USE_VFS="local", GSETTINGS_BACKEND="memory",
                SCRIP_TRACE_PREVIEWS="1",
+               HLATEX_TRACE_TIMINGS="1",
                XDG_CACHE_HOME=str(directory / "cache"),
                XDG_CONFIG_HOME=str(directory / "config"),
                XDG_STATE_HOME=str(directory / "state"))
@@ -206,6 +208,8 @@ def run(binary, directory, kind, edits):
             wait_for(lambda: named(app, f"Ln {edit_line}   Col 1"), "the edit position")
             xdotool("key", "ctrl+Return")
             wait_for(lambda: named(app, "Preview verified"), "verified source view")
+            if kind != "article" and chapter_dwell_ms:
+                time.sleep(chapter_dwell_ms / 1000)
             samples = []
             for index in range(edits):
                 previous = page_image(app) or first
@@ -222,6 +226,7 @@ def run(binary, directory, kind, edits):
                     trace.seek(trace_start)
                     updates = [json.loads(line.split(b" ", 1)[1]) for line in trace
                                if line.startswith(b"scrip-preview ") and line.endswith(b"\n")]
+                    updates = [update for update in updates if update["quality"] != "ready"]
                 samples.append({"painted_ms": painted,
                                 "chapter_draft": chapter_draft, "verified_ms": verified_ms,
                                 "checkpoint": any(update["checkpoint"] for update in updates)
@@ -244,10 +249,13 @@ def run(binary, directory, kind, edits):
             wait_for(output.is_file, "exported PDF")
             with output.open("rb") as pdf:
                 assert pdf.read(5) == b"%PDF-"
+            phases = [json.loads(line.split(b" ", 1)[1]) for line in log_path.read_bytes().splitlines()
+                      if line.startswith((b"scrip-timing ", b"hlatex-timing "))]
             return {"fixture": kind, "first_painted_ms": first_ms,
-                    "initially_verified_ms": initially_verified_ms, "edit_line": edit_line, "edits": samples,
+                    "initially_verified_ms": initially_verified_ms, "edit_line": edit_line,
+                    "chapter_dwell_ms": chapter_dwell_ms, "edits": samples,
                     "error_ms": error_ms, "recovered_ms": recovered_ms,
-                    "export_ms": milliseconds(started)}
+                    "export_ms": milliseconds(started), "phases": phases}
         except Exception:
             print(log_path.read_text(), end="", file=sys.stderr)
             print([node.get_name() for node in descendants(app)], file=sys.stderr)
@@ -267,6 +275,8 @@ def milliseconds(started):
 
 def summary(samples):
     ordered = sorted(samples)
+    if not ordered:
+        return None
     return {"p50": statistics.median(ordered), "p95": ordered[math.ceil(0.95 * len(ordered)) - 1]}
 
 
@@ -276,10 +286,14 @@ def main():
     parser.add_argument("--fixture", choices=("article", "thesis", "figures"), action="append")
     parser.add_argument("--opens", type=int, default=3)
     parser.add_argument("--edits", type=int, default=10)
+    parser.add_argument("--chapter-dwell-ms", type=int, default=0,
+                        help="Wait after selecting the chapter to model a pause before editing")
     parser.add_argument("--output", type=argparse.FileType("w"), default=sys.stdout)
     args = parser.parse_args()
     if min(args.opens, args.edits) < 1:
         parser.error("opens and edits must be positive")
+    if args.chapter_dwell_ms < 0:
+        parser.error("chapter dwell must be nonnegative")
     with subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address"],
                           text=True, stdout=subprocess.PIPE) as bus:
         try:
@@ -300,13 +314,16 @@ def measure(args):
         runs = []
         for _ in range(args.opens):
             with tempfile.TemporaryDirectory(prefix="scrip-benchmark-") as directory:
-                runs.append(run(args.scrip.resolve(), Path(directory), kind, args.edits))
+                runs.append(run(args.scrip.resolve(), Path(directory), kind, args.edits,
+                                args.chapter_dwell_ms))
         edits = [edit for run_result in runs for edit in run_result["edits"]]
         reported = [edit["checkpoint"] for edit in edits if edit["checkpoint"] is not None]
         print(json.dumps({
             "fixture": kind,
             "cold_painted_ms": summary([r["first_painted_ms"] for r in runs]),
             "cold_verified_ms": summary([r["initially_verified_ms"] for r in runs]),
+            "first_edit_painted_ms": summary([r["edits"][0]["painted_ms"] for r in runs]),
+            "checkpoint_hit_painted_ms": summary([e["painted_ms"] for e in edits if e["checkpoint"]]),
             "warm_painted_ms": summary([e["painted_ms"] for e in edits]),
             "warm_verified_ms": summary([e["verified_ms"] for e in edits]),
             "chapter_drafts": sum(e["chapter_draft"] for e in edits),

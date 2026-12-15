@@ -41,6 +41,8 @@ Switch between files in the project sidebar. The preview follows edits and keeps
 
 Ctrl+click a verified preview to jump to the corresponding source. After an interrupted session, reopen the project to restore local drafts of your unsaved changes.
 
+Open **Build Diagnostics** from the app menu to copy the engine version, active profile, and last build error code. You can review a compiler excerpt before choosing to include it.
+
 ## Build from source
 
 Install Rust 1.92 or newer. On Debian or Ubuntu, install `build-essential pkg-config libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev`.

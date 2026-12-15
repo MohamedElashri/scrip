@@ -110,6 +110,10 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     let mapped = worker
         .block_on(async {
             let socket = editor.connection.ready().await.unwrap();
+            let info = hlatex::service::client::engine_info(socket).await.unwrap();
+            assert_eq!(info.protocol, 1);
+            assert_eq!(info.version, hlatex::VERSION);
+            assert_eq!(info.profile, "tl-xe-academic-1");
             hlatex::service::client::verified_source(
                 socket,
                 &scope,
@@ -143,6 +147,7 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     buffer.set_text(&original.replace("Original page.", "\\undefinedScripTestCommand"));
     assert!(wait_for(|| editor.diagnostic.is_visible()));
     assert_eq!(preview(&editor), initial);
+    check_diagnostics(&editor);
 
     buffer.set_text(&original.replace("Original page.", "Updated without saving."));
     assert!(
@@ -204,4 +209,48 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         "Edited by another program.\n",
     );
     editor.window.destroy();
+}
+
+fn check_diagnostics(editor: &Editor) {
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.build-diagnostics", None)
+        .unwrap();
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+        .find(|window| window.title().as_deref() == Some("Build Diagnostics"))
+        .unwrap();
+    let content = dialog.content_area();
+    let scroll = content
+        .first_child()
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let view = scroll.child().and_downcast::<gtk::TextView>().unwrap();
+    let toggle = scroll
+        .next_sibling()
+        .and_downcast::<gtk::CheckButton>()
+        .unwrap();
+    let read = || {
+        let buffer = view.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
+    };
+    assert!(!toggle.is_active());
+    let safe = read();
+    assert!(safe.contains("UNDEFINED_CONTROL_SEQUENCE"));
+    assert!(!safe.contains("chapters/part.tex"));
+    assert!(!safe.contains("undefinedScripTestCommand"));
+    toggle.set_active(true);
+    assert!(read().contains("undefinedScripTestCommand"));
+    toggle.set_active(false);
+    dialog.response(gtk::ResponseType::Apply);
+    let clipboard = dialog.clipboard();
+    let copied = std::rc::Rc::new(std::cell::RefCell::new(None));
+    glib::spawn_future_local({
+        let copied = copied.clone();
+        async move {
+            copied.replace(clipboard.read_text_future().await.unwrap());
+        }
+    });
+    assert!(wait_for(|| copied.borrow().is_some()));
+    assert_eq!(copied.borrow().as_ref(), Some(&safe));
+    dialog.close();
 }

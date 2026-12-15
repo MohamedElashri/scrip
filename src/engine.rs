@@ -182,13 +182,28 @@ impl Connection {
         Ok(socket)
     }
 
+    fn hosted_renderer(&self) -> Option<HostedPreviews> {
+        let mut previews = self.startup.as_ref()?.previews.lock().ok()?;
+        if previews.renderer.is_none() {
+            previews.renderer = previews.pending.try_recv().ok();
+        }
+        previews.renderer.clone()
+    }
+
+    pub async fn prewarm(&self, project: String, snapshot: Snapshot, focus: Anchor) -> bool {
+        match self.hosted_renderer() {
+            Some(renderer) => renderer.prewarm_chapter(project, snapshot, focus).await,
+            None => false,
+        }
+    }
+
     pub async fn local_draft(
         &self,
         project: &str,
         snapshot: &Snapshot,
         focus: Option<&Anchor>,
     ) -> Option<Result<LocalDraft, BuildError>> {
-        let Some(startup) = &self.startup else {
+        if self.startup.is_none() {
             return hlatex::service::client::draft_preview(
                 self.socket.as_deref()?,
                 project,
@@ -202,19 +217,12 @@ impl Connection {
                     title_page: focus.is_none(),
                 })
             });
-        };
-        let renderer = || {
-            let mut previews = startup.previews.lock().ok()?;
-            if previews.renderer.is_none() {
-                previews.renderer = previews.pending.try_recv().ok();
-            }
-            previews.renderer.clone()
-        };
-        let renderer = if let Some(renderer) = renderer() {
+        }
+        let renderer = if let Some(renderer) = self.hosted_renderer() {
             renderer
         } else {
             self.ready().await.ok()?;
-            renderer()?
+            self.hosted_renderer()?
         };
         if let Some(frame) = renderer
             .draft_frame(project.to_owned(), snapshot.clone(), focus.cloned())

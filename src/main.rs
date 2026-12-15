@@ -1,3 +1,4 @@
+mod diagnostics;
 mod engine;
 mod files;
 mod find;
@@ -71,6 +72,12 @@ fn run() -> Result<glib::ExitCode, Box<dyn std::error::Error>> {
         } else {
             (engine::Connection::external(profile, args.socket), None)
         };
+    if args.root.as_ref().is_some_and(|path| path.is_file())
+        && !first_preview::directory().is_dir()
+        && settings::Settings::load().unwrap_or_default().live_preview
+    {
+        connection.start();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

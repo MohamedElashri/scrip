@@ -4,11 +4,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use hlatex::model::{BuildError, Location, Sha256Digest};
+use hlatex::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use hlatex::runner::Anchor;
 use hlatex::service::client::{self, PreviewPage};
 use hlatex::service::{HostedImage, PreviewPosition};
@@ -61,9 +61,11 @@ enum EngineMessage {
     RestoreDraft(u64, DraftIdentity, oneshot::Sender<bool>),
     Browse(u64, usize, Result<glib::Bytes, String>),
     Jump(u64, Pager, Result<Option<Location>, String>),
-    PreviewFailed(u64, String, Option<Location>),
+    PreviewFailed(u64, BuildError),
+    Prewarm(u64, String, hlatex::snapshot::Snapshot, Anchor),
+    CheckpointReady(u64, String),
     RecoveryFailed(String, String),
-    ExportFinished(Result<PathBuf, String>),
+    ExportFinished(String, Result<PathBuf, BuildError>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,15 +134,18 @@ pub struct Editor {
     diagnostic: gtk::Button,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
     problem: RefCell<Option<Location>>,
+    last_build_error: RefCell<Option<Rc<BuildError>>>,
     workspace: RefCell<Workspace>,
     generation: Cell<u64>,
     checkpoint: Cell<CheckpointStatus>,
     trace_previews: bool,
+    pending_paint: Cell<Option<Instant>>,
     recent_drafts: RefCell<VecDeque<RecentDraft>>,
     debounce: RefCell<Option<glib::SourceId>>,
     recovery_timer: RefCell<Option<glib::SourceId>>,
     recovery: RefCell<Option<Arc<Recovery>>>,
     preview_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    prewarm_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
     exporting: Cell<bool>,
     closing: Cell<bool>,
     connection: Connection,
@@ -376,6 +381,7 @@ impl Editor {
             diagnostic,
             chooser: RefCell::default(),
             problem: RefCell::default(),
+            last_build_error: RefCell::default(),
             workspace: RefCell::default(),
             generation: Cell::new(0),
             debounce: RefCell::default(),
@@ -383,8 +389,10 @@ impl Editor {
             recovery: RefCell::default(),
             checkpoint: Cell::new(CheckpointStatus::Cold),
             trace_previews: std::env::var_os("SCRIP_TRACE_PREVIEWS").is_some(),
+            pending_paint: Cell::new(None),
             recent_drafts: RefCell::default(),
             preview_task: RefCell::default(),
+            prewarm_task: RefCell::default(),
             exporting: Cell::new(false),
             closing: Cell::new(false),
             connection,
@@ -430,7 +438,7 @@ impl Editor {
         });
         self.action(app, "find", &["<Primary>f"], |editor| editor.find.open());
         self.action(app, "preview", &["<Primary>Return"], |editor| {
-            editor.queue_preview(true, Duration::ZERO)
+            editor.queue_preview_with_prewarm(true, Duration::ZERO, true)
         });
         self.action(app, "export", &["<Primary><Shift>e"], Self::choose_export);
         self.action(
@@ -444,6 +452,14 @@ impl Editor {
         });
         self.action(app, "about", &[], |editor| {
             preferences::show_about(&editor.window, editor.connection.profile.id());
+        });
+        self.action(app, "build-diagnostics", &[], |editor| {
+            crate::diagnostics::present(
+                &editor.window,
+                &editor.connection,
+                &editor.runtime,
+                editor.last_build_error.borrow().clone(),
+            );
         });
         self.action(
             app,
@@ -477,6 +493,7 @@ impl Editor {
         menu_items.append_submenu(Some("Theme"), &themes);
         let help_items = gio::Menu::new();
         help_items.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+        help_items.append(Some("Build Diagnostics…"), Some("win.build-diagnostics"));
         help_items.append(Some("About Scrip"), Some("win.about"));
         menu_items.append_section(None, &help_items);
         menu.set_menu_model(Some(&menu_items));
@@ -604,6 +621,21 @@ impl Editor {
             }
         });
         self.picture.add_controller(locate);
+        if self.trace_previews {
+            let weak = Rc::downgrade(self);
+            self.window.connect_map(move |window| {
+                if let Some(clock) = window.frame_clock() {
+                    let weak = weak.clone();
+                    clock.connect_after_paint(move |_| {
+                        if let Some(editor) = weak.upgrade()
+                            && let Some(started) = editor.pending_paint.take()
+                        {
+                            trace_interval(true, "gtk.paint", started);
+                        }
+                    });
+                }
+            });
+        }
         self.window.connect_close_request({
             let weak = Rc::downgrade(self);
             move |_| {
@@ -803,6 +835,7 @@ impl Editor {
         if self.live.is_active() && !first_preview::directory().is_dir() {
             self.connection.start();
         }
+        let scan = Instant::now();
         let (project, files) = match Project::open(path, &self.excluded)
             .and_then(|project| Ok((project.files()?, project)))
         {
@@ -812,6 +845,7 @@ impl Editor {
                 return;
             }
         };
+        trace_interval(self.trace_previews, "project.scan", scan);
         let root = project.root.clone();
         let directory = project
             .directory
@@ -844,6 +878,7 @@ impl Editor {
         self.page_title.set_text("Preview");
         self.preview_controls(false);
         self.diagnostic.set_visible(false);
+        self.last_build_error.take();
         self.files.populate(&files);
         *self.rows.borrow_mut() = files;
         self.refresh.set_sensitive(true);
@@ -899,6 +934,7 @@ impl Editor {
     fn activate_document(self: &Rc<Self>, path: &str, refresh: bool) {
         let changed_file = self.workspace.borrow().active.as_deref() != Some(path);
         if changed_file {
+            self.cancel_prewarm();
             self.checkpoint.set(CheckpointStatus::Cold);
             self.recent_drafts.borrow_mut().clear();
         }
@@ -934,7 +970,7 @@ impl Editor {
             self.status
                 .set_text("Source changed on disk · Ctrl+Shift+R to compare");
         } else if refresh && changed_file && path.ends_with(".tex") && self.live.is_active() {
-            self.queue_preview(true, Duration::ZERO);
+            self.queue_preview_with_prewarm(true, Duration::ZERO, true);
         }
     }
 
@@ -1402,7 +1438,14 @@ impl Editor {
         Ok(())
     }
 
+    fn cancel_prewarm(&self) {
+        if let Some(task) = self.prewarm_task.take() {
+            task.abort();
+        }
+    }
+
     fn invalidate_preview(&self) -> u64 {
+        self.cancel_prewarm();
         if let Some(timer) = self.debounce.borrow_mut().take() {
             timer.remove();
         }
@@ -1421,6 +1464,10 @@ impl Editor {
     }
 
     fn queue_preview(self: &Rc<Self>, focused: bool, delay: Duration) {
+        self.queue_preview_with_prewarm(focused, delay, false);
+    }
+
+    fn queue_preview_with_prewarm(self: &Rc<Self>, focused: bool, delay: Duration, prewarm: bool) {
         if self.workspace.borrow().project.is_none() {
             return;
         }
@@ -1433,13 +1480,13 @@ impl Editor {
         let timer = glib::timeout_add_local_once(delay, move || {
             if let Some(editor) = weak.upgrade() {
                 editor.debounce.borrow_mut().take();
-                editor.start_preview(generation, focused);
+                editor.start_preview(generation, focused, prewarm);
             }
         });
         *self.debounce.borrow_mut() = Some(timer);
     }
 
-    fn start_preview(&self, generation: u64, focused: bool) {
+    fn start_preview(&self, generation: u64, focused: bool, prewarm: bool) {
         let workspace = self.workspace.borrow();
         let Some(project) = workspace.project.clone() else {
             return;
@@ -1476,8 +1523,10 @@ impl Editor {
             .collect();
         let connection = self.connection.clone();
         let events = self.events.clone();
+        let trace = self.trace_previews;
         *self.preview_task.borrow_mut() = Some(self.runtime.spawn(async move {
             let result = async {
+                let capture = Instant::now();
                 let profile = connection.profile.clone();
                 let inputs = project.clone();
                 let cache_from_disk = cache.as_ref().filter(|_| show_saved).cloned();
@@ -1500,8 +1549,10 @@ impl Editor {
                         Ok::<_, BuildError>((snapshot, saved, draft, can_restore, focus))
                     })
                     .await
-                    .map_err(|error| (error.to_string(), None))?
-                    .map_err(parse_error)?;
+                    .map_err(|error| {
+                        BuildError::new(Stage::Snapshot, ErrorCode::StorageError, error.to_string())
+                    })??;
+                trace_interval(trace, "preview.snapshot", capture);
                 let already_saved = saved.is_some();
 
                 if let Some(png) = saved {
@@ -1529,6 +1580,7 @@ impl Editor {
                 } else {
                     false
                 };
+                let draft_started = Instant::now();
                 let local = if already_saved || restored {
                     None
                 } else {
@@ -1536,6 +1588,7 @@ impl Editor {
                         .local_draft(&project.scope, &snapshot, focus.as_ref())
                         .await
                 };
+                trace_interval(trace, "preview.local_draft", draft_started);
                 let update = |page: PreviewPage, ready| {
                     if let Some(directory) = &cache
                         && page.quality == "verified"
@@ -1552,53 +1605,55 @@ impl Editor {
                     let _ = events.send(EngineMessage::Page(generation, page, ready, identity));
                 };
                 let local_attempted = local.is_some();
-                match local {
-                    Some(Ok(page)) => {
-                        let checkpoint = page.frame.checkpoint;
-                        let _ =
-                            events.send(EngineMessage::LocalDraft(generation, page, draft.clone()));
-                        if checkpoint {
-                            // A newer keystroke cancels this task. Give typing a
-                            // short pause before starting full verification.
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                        }
+                if let Some(Ok(page)) = local {
+                    let checkpoint = page.frame.checkpoint;
+                    let _ = events.send(EngineMessage::LocalDraft(generation, page, draft.clone()));
+                    if checkpoint {
+                        // A newer keystroke cancels this task. Give typing a
+                        // short pause before starting full verification.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
-                    Some(Err(error)) => {
-                        let (message, location) = parse_error(error);
-                        let _ = events
-                            .send(EngineMessage::PreviewFailed(generation, message, location));
-                    }
-                    None => {}
                 }
-                let socket = connection
-                    .ready()
-                    .await
-                    .map_err(|message| (message, None))?;
-                if local_attempted || (restored || already_saved) && connection.is_hosted() {
-                    client::watch_preview_after_draft(
-                        socket,
-                        &project.scope,
-                        &snapshot,
-                        focus.as_ref(),
-                        update,
-                    )
-                    .await
-                } else {
-                    client::watch_preview_with_readiness(
-                        socket,
-                        &project.scope,
-                        &snapshot,
-                        focus.as_ref(),
-                        true,
-                        update,
-                    )
-                    .await
+                let socket = connection.ready().await.map_err(connection_error)?;
+                let result =
+                    if local_attempted || (restored || already_saved) && connection.is_hosted() {
+                        client::watch_preview_after_draft(
+                            socket,
+                            &project.scope,
+                            &snapshot,
+                            focus.as_ref(),
+                            update,
+                        )
+                        .await
+                    } else {
+                        client::watch_preview_with_readiness(
+                            socket,
+                            &project.scope,
+                            &snapshot,
+                            focus.as_ref(),
+                            true,
+                            update,
+                        )
+                        .await
+                    };
+                if result.is_ok()
+                    && prewarm
+                    && connection.is_hosted()
+                    && let Some(focus) = focus
+                    && focus.path != project.root
+                {
+                    let _ = events.send(EngineMessage::Prewarm(
+                        generation,
+                        project.scope,
+                        snapshot,
+                        focus,
+                    ));
                 }
-                .map_err(parse_error)
+                result
             }
             .await;
-            if let Err((message, location)) = result {
-                let _ = events.send(EngineMessage::PreviewFailed(generation, message, location));
+            if let Err(error) = result {
+                let _ = events.send(EngineMessage::PreviewFailed(generation, error));
             }
         }));
     }
@@ -1645,14 +1700,19 @@ impl Editor {
         let connection = self.connection.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let socket = connection.ready().await?;
+                let socket = connection.ready().await.map_err(connection_error)?;
                 let profile = connection.profile.clone();
                 let inputs = project.clone();
                 let snapshot =
                     tokio::task::spawn_blocking(move || inputs.capture(&profile, buffers))
                         .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.message)?;
+                        .map_err(|error| {
+                            BuildError::new(
+                                Stage::Snapshot,
+                                ErrorCode::StorageError,
+                                error.to_string(),
+                            )
+                        })??;
                 client::export_pdf(
                     socket,
                     &format!("{}-pdf", project.scope),
@@ -1660,17 +1720,41 @@ impl Editor {
                     &output,
                     replace,
                 )
-                .await
-                .map_err(|error| error.message)?;
+                .await?;
                 Ok(output)
             }
             .await;
-            let _ = events.send(EngineMessage::ExportFinished(result));
+            let _ = events.send(EngineMessage::ExportFinished(project.scope, result));
         });
     }
 
     fn handle(self: &Rc<Self>, message: EngineMessage) {
         match message {
+            EngineMessage::Prewarm(generation, project, snapshot, focus)
+                if generation == self.generation.get()
+                    && self.live.is_active()
+                    && self.workspace.borrow().active.as_deref() == Some(&focus.path) =>
+            {
+                self.cancel_prewarm();
+                let connection = self.connection.clone();
+                let events = self.events.clone();
+                self.prewarm_task
+                    .replace(Some(self.runtime.spawn(async move {
+                        let path = focus.path.clone();
+                        if connection.prewarm(project, snapshot, focus).await {
+                            let _ = events.send(EngineMessage::CheckpointReady(generation, path));
+                        }
+                    })));
+            }
+            EngineMessage::CheckpointReady(generation, path)
+                if generation == self.generation.get()
+                    && self.workspace.borrow().active.as_deref() == Some(&path) =>
+            {
+                if self.checkpoint.get() == CheckpointStatus::Cold {
+                    self.checkpoint.set(CheckpointStatus::Ready);
+                }
+                self.trace_preview(generation, "checkpoint_ready", "ready", true);
+            }
             EngineMessage::SavedPage(generation, png, displayed)
                 if generation == self.generation.get() =>
             {
@@ -1828,13 +1912,13 @@ impl Editor {
                     Err(error) => self.report(format!("Could not display preview. {error}"), None),
                 }
             }
-            EngineMessage::PreviewFailed(generation, message, location)
+            EngineMessage::PreviewFailed(generation, error)
                 if generation == self.generation.get() =>
             {
                 if self.picture.paintable().is_some() {
                     self.page_title.set_text("Previous preview");
                 }
-                self.report(message, location);
+                self.report_build_error(error);
                 self.empty
                     .set_description(Some("See the build message below."));
             }
@@ -1875,16 +1959,25 @@ impl Editor {
                 self.status.set_text("Could not save recovery drafts");
                 self.status.set_tooltip_text(Some(&error));
             }
-            EngineMessage::ExportFinished(result) => {
+            EngineMessage::ExportFinished(project, result) => {
                 self.exporting.set(false);
                 self.export.set_sensitive(true);
+                if self
+                    .workspace
+                    .borrow()
+                    .project
+                    .as_ref()
+                    .is_none_or(|active| active.scope != project)
+                {
+                    return;
+                }
                 match result {
                     Ok(path) => {
                         self.status
                             .set_text(&format!("Exported {}", path.display()));
                         self.status.set_tooltip_text(path.to_str());
                     }
-                    Err(error) => self.report(error, None),
+                    Err(error) => self.report_build_error(error),
                 }
             }
             _ => {}
@@ -1964,6 +2057,9 @@ impl Editor {
     }
 
     fn present_paintable(&self, page: &gdk::Paintable) {
+        if self.trace_previews {
+            self.pending_paint.set(Some(Instant::now()));
+        }
         self.picture.set_paintable(Some(page));
         self.paper.set_visible_child_name("page");
         self.preview_controls(true);
@@ -2017,6 +2113,11 @@ impl Editor {
             .await;
             let _ = events.send(EngineMessage::Browse(generation, page, result));
         });
+    }
+
+    fn report_build_error(&self, error: BuildError) {
+        self.report(error.message.clone(), error.location.clone());
+        self.last_build_error.replace(Some(Rc::new(error)));
     }
 
     fn report(&self, message: String, location: Option<Location>) {
@@ -2175,6 +2276,7 @@ impl Editor {
 
 impl Drop for Editor {
     fn drop(&mut self) {
+        self.cancel_prewarm();
         if let Some(timer) = self.recovery_timer.get_mut().take() {
             timer.remove();
         }
@@ -2206,6 +2308,7 @@ fn bar(title: &gtk::Label) -> gtk::Box {
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon);
     button.set_tooltip_text(Some(tooltip));
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
     button.add_css_class("flat");
     button
 }
@@ -2214,6 +2317,15 @@ fn source_text(buffer: &sourceview::Buffer) -> glib::GString {
     buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
 }
 
-fn parse_error(error: BuildError) -> (String, Option<Location>) {
-    (error.message, error.location)
+fn trace_interval(enabled: bool, stage: &str, started: Instant) {
+    if enabled {
+        eprintln!(
+            "scrip-timing {}",
+            serde_json::json!({"stage": stage, "ms": started.elapsed().as_micros() as f64 / 1000.0})
+        );
+    }
+}
+
+fn connection_error(message: String) -> BuildError {
+    BuildError::new(Stage::Runner, ErrorCode::IsolationUnavailable, message)
 }

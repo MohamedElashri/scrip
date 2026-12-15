@@ -21,4 +21,4 @@ xvfb-run -a -s '-screen 0 1360x860x24' /usr/bin/python3 tests/desktop_benchmark.
   --scrip "$HOME/.local/bin/scrip" --opens 5 --edits 10 --output timings.jsonl
 ```
 
-The script uses Python GObject with the AT-SPI 2.0 typelib, D-Bus, Xvfb, xdotool, and ImageMagick. Use the same host and sample counts for comparisons. Window capture adds sampling latency, so treat results as end-to-end observations. Checkpoint counts are available from builds that support `SCRIP_TRACE_PREVIEWS`.
+The script uses Python GObject with the AT-SPI 2.0 typelib, Pillow with X11 capture, D-Bus, Xvfb, and xdotool. Use the same host and sample counts for comparisons. Set `--chapter-dwell-ms` to measure an edit after time spent reading a verified chapter. The report includes actual screen paint, trace timings, and checkpoint hits.
