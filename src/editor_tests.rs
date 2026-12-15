@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use hlatex::profile::Profile;
 
-use super::{Connection, Editor};
+use super::{Connection, Editor, SaveError};
+use crate::recovery::Pending;
 
 fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -43,8 +45,14 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     let runsc = PathBuf::from(std::env::var_os("HLATEX_TEST_RUNSC").unwrap());
     let project = tempfile::tempdir().unwrap();
     let path = project.path().join("main.tex");
-    let original = "\\documentclass{article}\n\\begin{document}\nOriginal page.\n\\end{document}\n";
-    fs::write(&path, original).unwrap();
+    let chapter = project.path().join("chapters/part.tex");
+    fs::create_dir(chapter.parent().unwrap()).unwrap();
+    let original = "\\noindent Original page.\\par\n\nAnother paragraph.\\par\n";
+    fs::write(&chapter, original).unwrap();
+    fs::write(
+        &path,
+        "\\documentclass{article}\n\\usepackage[margin=1in]{geometry}\n\\pagestyle{empty}\n\\begin{document}\n\\input{chapters/part}\n\\end{document}\n",
+    ).unwrap();
 
     adw::init().unwrap();
     let application = adw::Application::builder()
@@ -75,13 +83,62 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     editor.open_project(&path);
     let verified = || editor.status.text().starts_with("Preview verified");
     assert!(
-        wait_for(|| (verified() && editor.picture.is_mapped()) || editor.diagnostic.is_visible())
-            && verified(),
+        wait_for(
+            || (verified() && editor.picture.is_mapped() && editor.picture.width() > 0)
+                || editor.diagnostic.is_visible()
+        ) && verified(),
         "{} ({:?})",
         editor.status.text(),
         editor.diagnostic.label(),
     );
     let initial = preview(&editor);
+    let texture = editor.picture.paintable().unwrap();
+    let width = f64::from(editor.picture.width());
+    let height = f64::from(editor.picture.height());
+    let raster_width = f64::from(texture.intrinsic_width());
+    let raster_height = f64::from(texture.intrinsic_height());
+    let scale = (width / raster_width).min(height / raster_height);
+    let active = editor.pager.get().unwrap();
+    let scope = editor
+        .workspace
+        .borrow()
+        .project
+        .as_ref()
+        .unwrap()
+        .scope
+        .clone();
+    let mapped = worker
+        .block_on(async {
+            let socket = editor.connection.ready().await.unwrap();
+            hlatex::service::client::verified_source(
+                socket,
+                &scope,
+                hlatex::service::PreviewPosition {
+                    revision: active.revision,
+                    snapshot: active.snapshot,
+                    page: active.page,
+                    x: 101.0,
+                    y: 105.0,
+                },
+            )
+            .await
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(mapped.path, "chapters/part.tex");
+    editor.locate_source(
+        (width - raster_width * scale) / 2.0 + 101.0 * scale,
+        (height - raster_height * scale) / 2.0 + 105.0 * scale,
+    );
+    assert!(
+        wait_for(
+            || editor.workspace.borrow().active.as_deref() == Some("chapters/part.tex")
+                || editor.diagnostic.is_visible()
+        ) && editor.workspace.borrow().active.as_deref() == Some("chapters/part.tex"),
+        "could not jump to included source: {} ({:?})",
+        editor.status.text(),
+        editor.diagnostic.label(),
+    );
     let buffer = editor.source.buffer();
     buffer.set_text(&original.replace("Original page.", "\\undefinedScripTestCommand"));
     assert!(wait_for(|| editor.diagnostic.is_visible()));
@@ -94,6 +151,57 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         editor.status.text()
     );
     assert!(!editor.diagnostic.is_visible());
-    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&chapter).unwrap(), original);
+
+    let output = tempfile::tempdir().unwrap();
+    let pdf = output.path().join("export.pdf");
+    editor.start_export(pdf.clone());
+    assert!(wait_for(|| pdf.is_file() || editor.diagnostic.is_visible()));
+    assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+
+    let replacement = project.path().join("replacement.tex");
+    fs::write(&replacement, "Edited by another program.\n").unwrap();
+    fs::rename(replacement, &chapter).unwrap();
+    assert!(
+        matches!(editor.save_documents(), Err(SaveError::Changed(path)) if path == "chapters/part.tex")
+    );
+    assert_eq!(
+        fs::read_to_string(&chapter).unwrap(),
+        "Edited by another program.\n"
+    );
+    assert!(buffer.is_modified());
+    editor.write_recovery().unwrap();
+    assert!(wait_for(|| editor
+        .recovery
+        .borrow()
+        .as_ref()
+        .is_some_and(|r| Arc::strong_count(r) == 1)));
+    let abandoned = editor.recovery.borrow_mut().take().unwrap();
+    Arc::try_unwrap(abandoned).ok().unwrap().abandon();
+    let pending = Pending::latest(&scope).unwrap().unwrap();
+    editor.restore_drafts(pending).unwrap();
+    let restored = editor.source.buffer();
+    assert!(restored.is_modified());
+    assert!(
+        restored
+            .text(&restored.start_iter(), &restored.end_iter(), true)
+            .contains("Updated without saving.")
+    );
+    assert!(
+        matches!(editor.save_documents(), Err(SaveError::Changed(path)) if path == "chapters/part.tex")
+    );
+    editor.compare_with_disk("chapters/part.tex");
+    let comparison = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+        .find(|window| window.title().as_deref() == Some("Compare chapters/part.tex"))
+        .unwrap();
+    comparison.response(gtk::ResponseType::Accept);
+    let reloaded = editor.source.buffer();
+    assert!(!reloaded.is_modified());
+    assert_eq!(
+        reloaded.text(&reloaded.start_iter(), &reloaded.end_iter(), true),
+        "Edited by another program.\n",
+    );
     editor.window.destroy();
 }

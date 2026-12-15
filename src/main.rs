@@ -5,6 +5,7 @@ mod first_preview;
 #[cfg(feature = "texyon-preview")]
 mod page_paintable;
 mod preferences;
+mod recovery;
 mod settings;
 mod theme;
 mod window;

@@ -3,14 +3,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use hlatex::model::{BuildError, Location, Sha256Digest};
 use hlatex::runner::Anchor;
-use hlatex::service::HostedImage;
 use hlatex::service::client::{self, PreviewPage};
+use hlatex::service::{HostedImage, PreviewPosition};
 
 #[cfg(test)]
 #[path = "editor_tests.rs"]
@@ -23,12 +24,27 @@ use crate::files::Files;
 use crate::find::Find;
 use crate::first_preview;
 use crate::preferences;
+use crate::recovery::{Draft, Drafts, Pending, Recovery};
 use crate::settings::Settings;
 use crate::theme::{self, Theme};
 
 struct Document {
     buffer: sourceview::Buffer,
     etag: Option<glib::GString>,
+    base: Sha256Digest,
+    conflicted: bool,
+    _monitor: Option<gio::FileMonitor>,
+}
+
+enum SaveError {
+    Changed(String),
+    Write(String),
+}
+
+struct RecoveryUpdate {
+    project: String,
+    recovery: Arc<Recovery>,
+    drafts: Drafts,
 }
 
 #[derive(Default)]
@@ -44,7 +60,9 @@ enum EngineMessage {
     SavedPage(u64, Vec<u8>, oneshot::Sender<()>),
     RestoreDraft(u64, DraftIdentity, oneshot::Sender<bool>),
     Browse(u64, usize, Result<glib::Bytes, String>),
+    Jump(u64, Pager, Result<Option<Location>, String>),
     PreviewFailed(u64, String, Option<Location>),
+    RecoveryFailed(String, String),
     ExportFinished(Result<PathBuf, String>),
 }
 
@@ -69,7 +87,7 @@ struct RecentDraft {
     status: CheckpointStatus,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Pager {
     revision: i64,
     snapshot: Sha256Digest,
@@ -117,8 +135,11 @@ pub struct Editor {
     workspace: RefCell<Workspace>,
     generation: Cell<u64>,
     checkpoint: Cell<CheckpointStatus>,
+    trace_previews: bool,
     recent_drafts: RefCell<VecDeque<RecentDraft>>,
     debounce: RefCell<Option<glib::SourceId>>,
+    recovery_timer: RefCell<Option<glib::SourceId>>,
+    recovery: RefCell<Option<Arc<Recovery>>>,
     preview_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
     exporting: Cell<bool>,
     closing: Cell<bool>,
@@ -256,6 +277,7 @@ impl Editor {
         picture.set_margin_end(20);
         picture.set_margin_top(20);
         picture.set_margin_bottom(20);
+        picture.set_tooltip_text(Some("Ctrl+click a verified preview to jump to source"));
         let preview_scroll = gtk::ScrolledWindow::builder()
             .child(&picture)
             .vexpand(true)
@@ -357,7 +379,10 @@ impl Editor {
             workspace: RefCell::default(),
             generation: Cell::new(0),
             debounce: RefCell::default(),
+            recovery_timer: RefCell::default(),
+            recovery: RefCell::default(),
             checkpoint: Cell::new(CheckpointStatus::Cold),
+            trace_previews: std::env::var_os("SCRIP_TRACE_PREVIEWS").is_some(),
             recent_drafts: RefCell::default(),
             preview_task: RefCell::default(),
             exporting: Cell::new(false),
@@ -396,6 +421,12 @@ impl Editor {
         self.action(app, "open", &["<Primary>o"], Self::choose_project);
         self.action(app, "save", &["<Primary>s"], |editor| {
             editor.save_all();
+        });
+        self.action(app, "compare-disk", &["<Primary><Shift>r"], |editor| {
+            let active = editor.workspace.borrow().active.clone();
+            if let Some(path) = active {
+                editor.compare_with_disk(&path);
+            }
         });
         self.action(app, "find", &["<Primary>f"], |editor| editor.find.open());
         self.action(app, "preview", &["<Primary>Return"], |editor| {
@@ -441,6 +472,7 @@ impl Editor {
             themes.append(Some(name), Some(&format!("win.theme::{}", theme.name())));
         }
         let menu_items = gio::Menu::new();
+        menu_items.append(Some("Compare with disk…"), Some("win.compare-disk"));
         menu_items.append(Some("Preferences…"), Some("win.preferences"));
         menu_items.append_submenu(Some("Theme"), &themes);
         let help_items = gio::Menu::new();
@@ -557,6 +589,21 @@ impl Editor {
                 }
             }
         });
+        let locate = gtk::GestureClick::new();
+        locate.set_button(gdk::BUTTON_PRIMARY);
+        locate.connect_released({
+            let weak = Rc::downgrade(self);
+            move |gesture, _, x, y| {
+                if gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK)
+                    && let Some(editor) = weak.upgrade()
+                {
+                    editor.locate_source(x, y);
+                }
+            }
+        });
+        self.picture.add_controller(locate);
         self.window.connect_close_request({
             let weak = Rc::downgrade(self);
             move |_| {
@@ -771,7 +818,7 @@ impl Editor {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        let document = match Self::load_document(&project, &root) {
+        let mut document = match Self::load_document(&project, &root) {
             Ok(document) => document,
             Err(error) => {
                 self.report(error, None);
@@ -781,8 +828,12 @@ impl Editor {
         self.project_title.set_text(&directory);
         self.project_title
             .set_tooltip_text(project.directory.to_str());
-        self.connect_document(&document);
+        self.connect_document(&project, &root, &mut document);
         self.invalidate_preview();
+        if let Some(timer) = self.recovery_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        self.recovery.borrow_mut().take();
         *self.workspace.borrow_mut() = Workspace {
             project: Some(project),
             documents: BTreeMap::from([(root.clone(), document)]),
@@ -805,6 +856,7 @@ impl Editor {
             self.empty
                 .set_description(Some("Use Preview at cursor to render a page."));
         }
+        self.offer_recovery();
     }
 
     fn load_document(project: &Project, path: &str) -> Result<Document, String> {
@@ -835,7 +887,13 @@ impl Editor {
         buffer.place_cursor(&buffer.start_iter());
         buffer.set_modified(false);
         theme::style_buffer(&buffer, adw::StyleManager::default().is_dark());
-        Ok(Document { buffer, etag })
+        Ok(Document {
+            buffer,
+            etag,
+            base: Sha256Digest::of(&bytes),
+            conflicted: false,
+            _monitor: None,
+        })
     }
 
     fn activate_document(self: &Rc<Self>, path: &str, refresh: bool) {
@@ -844,13 +902,13 @@ impl Editor {
             self.checkpoint.set(CheckpointStatus::Cold);
             self.recent_drafts.borrow_mut().clear();
         }
-        let buffer = {
+        let (buffer, conflict) = {
             let mut workspace = self.workspace.borrow_mut();
             let Some(project) = &workspace.project else {
                 return;
             };
             if !workspace.documents.contains_key(path) {
-                let document = match Self::load_document(project, path) {
+                let mut document = match Self::load_document(project, path) {
                     Ok(document) => document,
                     Err(error) => {
                         drop(workspace);
@@ -858,11 +916,12 @@ impl Editor {
                         return;
                     }
                 };
-                self.connect_document(&document);
+                self.connect_document(project, path, &mut document);
                 workspace.documents.insert(path.into(), document);
             }
             workspace.active = Some(path.into());
-            workspace.documents[path].buffer.clone()
+            let document = &workspace.documents[path];
+            (document.buffer.clone(), document.conflicted)
         };
         self.source.set_buffer(Some(&buffer));
         self.source.set_editable(true);
@@ -870,16 +929,44 @@ impl Editor {
         self.source.grab_focus();
         self.update_source_status();
         self.update_position();
-        if refresh && changed_file && path.ends_with(".tex") && self.live.is_active() {
+        if conflict {
+            self.invalidate_preview();
+            self.status
+                .set_text("Source changed on disk · Ctrl+Shift+R to compare");
+        } else if refresh && changed_file && path.ends_with(".tex") && self.live.is_active() {
             self.queue_preview(true, Duration::ZERO);
         }
     }
 
-    fn connect_document(self: &Rc<Self>, document: &Document) {
+    fn connect_document(self: &Rc<Self>, project: &Project, path: &str, document: &mut Document) {
+        let file = gio::File::for_path(project.directory.join(path));
+        if let Ok(monitor) =
+            file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+        {
+            let weak = Rc::downgrade(self);
+            let scope = project.scope.clone();
+            let path = path.to_owned();
+            monitor.connect_changed(move |_, _, _, event| {
+                if matches!(
+                    event,
+                    gio::FileMonitorEvent::ChangesDoneHint
+                        | gio::FileMonitorEvent::Deleted
+                        | gio::FileMonitorEvent::Created
+                        | gio::FileMonitorEvent::Renamed
+                        | gio::FileMonitorEvent::MovedIn
+                        | gio::FileMonitorEvent::MovedOut
+                ) && let Some(editor) = weak.upgrade()
+                {
+                    editor.source_changed_on_disk(&scope, &path, &file);
+                }
+            });
+            document._monitor = Some(monitor);
+        }
         document.buffer.connect_changed({
             let weak = Rc::downgrade(self);
             move |_| {
                 if let Some(editor) = weak.upgrade() {
+                    editor.schedule_recovery();
                     if editor.live.is_active() {
                         let debounce = match editor.checkpoint.get() {
                             #[cfg(feature = "texyon-preview")]
@@ -920,6 +1007,38 @@ impl Editor {
                 }
             }
         });
+    }
+
+    fn source_changed_on_disk(&self, scope: &str, path: &str, file: &gio::File) {
+        let mut workspace = self.workspace.borrow_mut();
+        if workspace
+            .project
+            .as_ref()
+            .is_none_or(|project| project.scope != scope)
+        {
+            return;
+        }
+        let Some(document) = workspace.documents.get_mut(path) else {
+            return;
+        };
+        let current_etag = file
+            .query_info(
+                "etag::value",
+                gio::FileQueryInfoFlags::NONE,
+                gio::Cancellable::NONE,
+            )
+            .ok()
+            .and_then(|info| info.etag());
+        if document.etag == current_etag {
+            return;
+        }
+        document.conflicted = true;
+        if workspace.active.as_deref() == Some(path) {
+            drop(workspace);
+            self.invalidate_preview();
+            self.status
+                .set_text("Source changed on disk · Ctrl+Shift+R to compare");
+        }
     }
 
     fn is_dirty(&self) -> bool {
@@ -972,6 +1091,7 @@ impl Editor {
             return true;
         }
         let result = self.save_documents();
+        let recovery = self.write_recovery();
         self.update_source_status();
         match result {
             Ok(()) => {
@@ -979,16 +1099,271 @@ impl Editor {
                 if self.live.is_active() && self.pager.get().is_none() {
                     self.queue_preview(true, Duration::ZERO);
                 }
+                if let Err(error) = recovery {
+                    self.report(format!("Could not update recovery drafts. {error}"), None);
+                }
                 true
             }
-            Err(error) => {
+            Err(SaveError::Changed(path)) => {
+                self.compare_with_disk(&path);
+                false
+            }
+            Err(SaveError::Write(error)) => {
                 self.report(error, None);
                 false
             }
         }
     }
 
-    fn save_documents(&self) -> Result<(), String> {
+    fn schedule_recovery(self: &Rc<Self>) {
+        if self.recovery_timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.recovery_timer.borrow_mut().take();
+                editor.queue_recovery_write();
+            }
+        });
+        *self.recovery_timer.borrow_mut() = Some(timer);
+    }
+
+    fn recovery_write(&self) -> io::Result<Option<RecoveryUpdate>> {
+        let workspace = self.workspace.borrow();
+        let Some(project) = &workspace.project else {
+            return Ok(None);
+        };
+        let drafts: BTreeMap<_, _> = workspace
+            .documents
+            .iter()
+            .filter(|(_, document)| document.buffer.is_modified())
+            .map(|(path, document)| {
+                (
+                    path.clone(),
+                    Draft {
+                        base: document.base,
+                        text: source_text(&document.buffer).to_string(),
+                    },
+                )
+            })
+            .collect();
+        let mut recovery = self.recovery.borrow_mut();
+        if drafts.is_empty() {
+            recovery.take();
+            return Ok(None);
+        }
+        if recovery.is_none() {
+            *recovery = Some(Arc::new(Recovery::new(&project.scope)?));
+        }
+        Ok(Some(RecoveryUpdate {
+            project: project.scope.clone(),
+            recovery: recovery.as_ref().unwrap().clone(),
+            drafts,
+        }))
+    }
+
+    fn queue_recovery_write(&self) {
+        match self.recovery_write() {
+            Ok(Some(RecoveryUpdate {
+                project,
+                recovery,
+                drafts,
+            })) => {
+                let sequence = recovery.reserve_write();
+                let events = self.events.clone();
+                self.runtime.spawn_blocking(move || {
+                    if let Err(error) = recovery.write(&drafts, sequence) {
+                        let _ =
+                            events.send(EngineMessage::RecoveryFailed(project, error.to_string()));
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.status.set_text("Could not save recovery drafts");
+                self.status.set_tooltip_text(Some(&error.to_string()));
+            }
+        }
+    }
+
+    fn write_recovery(&self) -> io::Result<()> {
+        if let Some(RecoveryUpdate {
+            recovery, drafts, ..
+        }) = self.recovery_write()?
+        {
+            recovery.write(&drafts, recovery.reserve_write())?;
+        }
+        Ok(())
+    }
+
+    fn offer_recovery(self: &Rc<Self>) {
+        let pending = {
+            let workspace = self.workspace.borrow();
+            let Some(project) = &workspace.project else {
+                return;
+            };
+            Pending::latest(&project.scope)
+        };
+        let pending = match pending {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return,
+            Err(error) => {
+                self.report(format!("Could not read recovery drafts. {error}"), None);
+                return;
+            }
+        };
+        let dialog = gtk::MessageDialog::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .text("Restore unsaved changes?")
+            .secondary_text(format!(
+                "Scrip found recovery drafts for {} project file(s).",
+                pending.drafts.len()
+            ))
+            .build();
+        dialog.add_button("Later", gtk::ResponseType::Cancel);
+        dialog
+            .add_button("Discard drafts", gtk::ResponseType::Reject)
+            .add_css_class("destructive-action");
+        dialog
+            .add_button("Restore", gtk::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        let pending = RefCell::new(Some(pending));
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |dialog, response| {
+            dialog.close();
+            let (Some(editor), Some(pending)) = (weak.upgrade(), pending.borrow_mut().take())
+            else {
+                return;
+            };
+            let result = match response {
+                gtk::ResponseType::Accept => editor.restore_drafts(pending),
+                gtk::ResponseType::Reject => pending.discard(),
+                _ => return,
+            };
+            if let Err(error) = result {
+                editor.report(format!("Could not finish recovery. {error}"), None);
+            }
+        });
+        dialog.present();
+    }
+
+    fn restore_drafts(self: &Rc<Self>, pending: Pending) -> io::Result<()> {
+        let documents = {
+            let workspace = self.workspace.borrow();
+            let project = workspace
+                .project
+                .as_ref()
+                .ok_or_else(|| io::Error::other("project closed"))?;
+            let rows = self.rows.borrow();
+            let mut documents = Vec::new();
+            for (path, draft) in &pending.drafts {
+                if !rows.contains(path) {
+                    return Err(io::Error::other(format!(
+                        "{path} is no longer in the project"
+                    )));
+                }
+                let mut document = Self::load_document(project, path).map_err(io::Error::other)?;
+                document.conflicted = document.base != draft.base;
+                document.base = draft.base;
+                document.buffer.set_text(&draft.text);
+                document.buffer.set_modified(true);
+                self.connect_document(project, path, &mut document);
+                documents.push((path.clone(), document));
+            }
+            documents
+        };
+        let active = documents.first().map(|(path, _)| path.clone());
+        self.workspace.borrow_mut().documents.extend(documents);
+        if let Some(active) = active {
+            self.activate_document(&active, false);
+        }
+        self.write_recovery()?;
+        pending.discard()?;
+        if self.live.is_active() {
+            self.queue_preview(true, Duration::ZERO);
+        }
+        Ok(())
+    }
+
+    fn compare_with_disk(self: &Rc<Self>, path: &str) {
+        let (current, disk) = {
+            let workspace = self.workspace.borrow();
+            let (Some(project), Some(current)) =
+                (&workspace.project, workspace.documents.get(path))
+            else {
+                return;
+            };
+            (current.buffer.clone(), Self::load_document(project, path))
+        };
+        let disk = match disk {
+            Ok(disk) => disk,
+            Err(error) => {
+                self.report(error, None);
+                return;
+            }
+        };
+        let dialog = gtk::Dialog::builder()
+            .title(format!("Compare {path}"))
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(900)
+            .default_height(440)
+            .build();
+        let columns = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        columns.set_margin_start(12);
+        columns.set_margin_end(12);
+        for (title, buffer) in [("In the editor", &current), ("On disk", &disk.buffer)] {
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            panel.append(&gtk::Label::new(Some(title)));
+            let view = sourceview::View::with_buffer(buffer);
+            view.set_editable(false);
+            view.set_monospace(true);
+            panel.append(
+                &gtk::ScrolledWindow::builder()
+                    .child(&view)
+                    .vexpand(true)
+                    .hexpand(true)
+                    .build(),
+            );
+            columns.append(&panel);
+        }
+        dialog.content_area().append(&columns);
+        dialog.add_button("Keep editing", gtk::ResponseType::Cancel);
+        dialog
+            .add_button("Reload disk version", gtk::ResponseType::Accept)
+            .add_css_class("destructive-action");
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        let path = path.to_owned();
+        let document = RefCell::new(Some(disk));
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |dialog, response| {
+            dialog.close();
+            if response == gtk::ResponseType::Accept
+                && let (Some(editor), Some(mut document)) =
+                    (weak.upgrade(), document.borrow_mut().take())
+            {
+                {
+                    let mut workspace = editor.workspace.borrow_mut();
+                    let Some(project) = &workspace.project else {
+                        return;
+                    };
+                    editor.connect_document(project, &path, &mut document);
+                    workspace.documents.insert(path.clone(), document);
+                }
+                editor.activate_document(&path, false);
+                editor.schedule_recovery();
+                if editor.live.is_active() {
+                    editor.queue_preview(true, Duration::ZERO);
+                }
+            }
+        });
+        dialog.present();
+    }
+
+    fn save_documents(&self) -> Result<(), SaveError> {
         let mut workspace = self.workspace.borrow_mut();
         let Some(project) = &workspace.project else {
             return Ok(());
@@ -998,12 +1373,14 @@ impl Editor {
             if !document.buffer.is_modified() {
                 continue;
             }
+            if document.conflicted {
+                return Err(SaveError::Changed(path.clone()));
+            }
             let file = gio::File::for_path(directory.join(path));
             let text = source_text(&document.buffer);
-            let etag = document
-                .etag
-                .as_deref()
-                .ok_or_else(|| format!("Cannot verify the original version of {path}."))?;
+            let etag = document.etag.as_deref().ok_or_else(|| {
+                SaveError::Write(format!("Cannot verify the original version of {path}."))
+            })?;
             document.etag = file
                 .replace_contents(
                     text.as_bytes(),
@@ -1012,7 +1389,14 @@ impl Editor {
                     gio::FileCreateFlags::NONE,
                     gio::Cancellable::NONE,
                 )
-                .map_err(|error| format!("Could not save {path}. {error}"))?;
+                .map_err(|error| {
+                    if error.matches(gio::IOErrorEnum::WrongEtag) {
+                        SaveError::Changed(path.clone())
+                    } else {
+                        SaveError::Write(format!("Could not save {path}. {error}"))
+                    }
+                })?;
+            document.base = Sha256Digest::of(text.as_bytes());
             document.buffer.set_modified(false);
         }
         Ok(())
@@ -1285,7 +1669,7 @@ impl Editor {
         });
     }
 
-    fn handle(&self, message: EngineMessage) {
+    fn handle(self: &Rc<Self>, message: EngineMessage) {
         match message {
             EngineMessage::SavedPage(generation, png, displayed)
                 if generation == self.generation.get() =>
@@ -1322,6 +1706,13 @@ impl Editor {
                     frame: page,
                     title_page,
                 } = draft;
+                let scope = if page.chapter {
+                    "chapter_draft"
+                } else if title_page {
+                    "title_draft"
+                } else {
+                    "root"
+                };
                 #[cfg(feature = "texyon-preview")]
                 let fast = matches!(&page.image, HostedImage::Rgba { .. });
                 #[cfg(not(feature = "texyon-preview"))]
@@ -1364,6 +1755,7 @@ impl Editor {
                 };
                 match shown {
                     Ok(()) if page.chapter => {
+                        self.trace_preview(generation, scope, "provisional", page.checkpoint);
                         let status = if fast {
                             CheckpointStatus::Fast
                         } else {
@@ -1375,6 +1767,7 @@ impl Editor {
                         }
                     }
                     Ok(()) => {
+                        self.trace_preview(generation, scope, "provisional", page.checkpoint);
                         if title_page {
                             self.page_title.set_text("Title page");
                         } else {
@@ -1391,6 +1784,7 @@ impl Editor {
             {
                 match self.show_page(glib::Bytes::from_owned(page.png)) {
                     Ok(()) => {
+                        self.trace_preview(generation, &page.scope, &page.quality, page.checkpoint);
                         if let Some(identity) = identity {
                             self.remember_draft(identity, page.local_page, CheckpointStatus::Used);
                         } else if page.quality == "verified" {
@@ -1461,6 +1855,26 @@ impl Editor {
                 }
                 self.update_pager();
             }
+            EngineMessage::Jump(generation, pager, result)
+                if generation == self.generation.get() && self.pager.get() == Some(pager) =>
+            {
+                match result {
+                    Ok(Some(location)) => self.jump_to_location(&location),
+                    Ok(None) => self.status.set_text("No source at this preview location"),
+                    Err(error) => self.report(error, None),
+                }
+            }
+            EngineMessage::RecoveryFailed(project, error)
+                if self
+                    .workspace
+                    .borrow()
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.scope == project) =>
+            {
+                self.status.set_text("Could not save recovery drafts");
+                self.status.set_tooltip_text(Some(&error));
+            }
             EngineMessage::ExportFinished(result) => {
                 self.exporting.set(false);
                 self.export.set_sensitive(true);
@@ -1487,6 +1901,17 @@ impl Editor {
         self.page_title.set_text(&format!("{label} · page {page}"));
         self.status
             .set_text("Chapter draft · checking the complete document");
+    }
+
+    fn trace_preview(&self, generation: u64, scope: &str, quality: &str, checkpoint: bool) {
+        if self.trace_previews {
+            eprintln!(
+                "scrip-preview {}",
+                serde_json::json!({
+                    "generation": generation, "scope": scope, "quality": quality, "checkpoint": checkpoint,
+                })
+            );
+        }
     }
 
     fn remember_draft(&self, identity: DraftIdentity, page: usize, status: CheckpointStatus) {
@@ -1617,10 +2042,13 @@ impl Editor {
     }
 
     fn jump_to_problem(self: &Rc<Self>) {
-        let problem = self.problem.borrow();
-        let Some(location) = problem.as_ref() else {
+        let Some(location) = self.problem.borrow().clone() else {
             return;
         };
+        self.jump_to_location(&location);
+    }
+
+    fn jump_to_location(self: &Rc<Self>, location: &Location) {
         let Some(path) = self
             .rows
             .borrow()
@@ -1636,9 +2064,69 @@ impl Editor {
             .line
             .and_then(|line| buffer.iter_at_line(line.saturating_sub(1) as i32))
         {
+            if let Some(column) = location.column {
+                let offset = column.saturating_sub(1).min(i32::MAX as u32) as i32;
+                let limit = if iter.ends_line() {
+                    iter
+                } else {
+                    let mut end = iter;
+                    end.forward_to_line_end();
+                    end
+                };
+                iter.set_line_offset(offset.min(limit.line_offset()));
+            }
             buffer.place_cursor(&iter);
             self.source.scroll_to_iter(&mut iter, 0.1, true, 0.0, 0.3);
         }
+    }
+
+    fn locate_source(&self, x: f64, y: f64) {
+        let (Some(pager), Some(texture), Some(project)) = (
+            self.pager.get(),
+            self.picture.paintable(),
+            self.workspace.borrow().project.clone(),
+        ) else {
+            return;
+        };
+        if self.browsing.get() {
+            return;
+        }
+        let image_width = f64::from(texture.intrinsic_width());
+        let image_height = f64::from(texture.intrinsic_height());
+        if image_width <= 0.0 || image_height <= 0.0 {
+            return;
+        }
+        let width = f64::from(self.picture.width());
+        let height = f64::from(self.picture.height());
+        let scale = (width / image_width).min(height / image_height);
+        let x = (x - (width - image_width * scale) / 2.0) / scale;
+        let y = (y - (height - image_height * scale) / 2.0) / scale;
+        if !(0.0..image_width).contains(&x) || !(0.0..image_height).contains(&y) {
+            return;
+        }
+        let generation = self.generation.get();
+        let connection = self.connection.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let socket = connection.ready().await?;
+                client::verified_source(
+                    socket,
+                    &project.scope,
+                    PreviewPosition {
+                        revision: pager.revision,
+                        snapshot: pager.snapshot,
+                        page: pager.page,
+                        x,
+                        y,
+                    },
+                )
+                .await
+                .map_err(|error| error.message)
+            }
+            .await;
+            let _ = events.send(EngineMessage::Jump(generation, pager, result));
+        });
     }
 
     fn preview_controls(&self, ready: bool) {
@@ -1687,6 +2175,9 @@ impl Editor {
 
 impl Drop for Editor {
     fn drop(&mut self) {
+        if let Some(timer) = self.recovery_timer.get_mut().take() {
+            timer.remove();
+        }
         if let Some(timer) = self.debounce.get_mut().take() {
             timer.remove();
         }

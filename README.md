@@ -1,10 +1,16 @@
 # Scrip
 
-Scrip is a native Linux LaTeX editor powered by [hlatex](https://github.com/MohamedElashri/hlatex). It combines a source editor, project files, live PDF preview, and source-linked diagnostics in one window.
+[![Latest release](https://img.shields.io/github/v/release/MohamedElashri/scrip)][releases]
+[![CI](https://github.com/MohamedElashri/scrip/actions/workflows/ci.yml/badge.svg?branch=main)][ci]
+[![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+
+**A native Linux LaTeX editor with live PDF preview.**
+
+Edit a multi-file project, jump to source diagnostics, and export a verified PDF from one window. [hlatex][hlatex] powers compilation and preview.
+
+![Scrip showing the project sidebar, LaTeX source, and verified PDF preview side by side](docs/scrip.webp)
 
 ## Install
-
-On x86-64 Linux, run as your regular user. Scrip uses GTK 4, libadwaita, GtkSourceView 5, and SQLite from your distribution. The installer sets up hlatex and its pinned XeLaTeX runtime.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MohamedElashri/scrip/main/install.sh | sh
@@ -12,15 +18,30 @@ export PATH="$HOME/.local/bin:$PATH"
 scrip paper/main.tex
 ```
 
-On Debian or Ubuntu, the runtime libraries are `libgtk-4-1 libadwaita-1-0 libgtksourceview-5-0 libsqlite3-0`. See the [hlatex requirements](https://github.com/MohamedElashri/hlatex#install) for the sandbox and installer.
+The rootless installer downloads the [latest release][releases], hlatex, and its pinned XeLaTeX runtime.
+
+<details>
+<summary>Linux requirements</summary>
+
+Scrip runs on x86-64 Linux and uses GTK 4, libadwaita, GtkSourceView 5, and SQLite from your distribution. On Debian or Ubuntu, the runtime packages are `libgtk-4-1 libadwaita-1-0 libgtksourceview-5-0 libsqlite3-0`. See the [hlatex requirements][requirements] for the sandbox and installer.
+
+</details>
 
 ## Use Scrip
 
-Open the main `.tex` file with **Ctrl+O** and switch between included files in the project sidebar. The preview updates as you type. If compilation fails, Scrip keeps the last successful page and shows the error. Use **Ctrl+S** to save and **Ctrl+Shift+E** for a verified build. Set the theme to System, Light, or Dark in **Preferences**, where you can also adjust font, spacing, and preview behavior.
+| Action | Shortcut |
+| --- | --- |
+| Open the main `.tex` file | Ctrl+O |
+| Save project files | Ctrl+S |
+| Preview at the cursor | Ctrl+Enter |
+| Export a verified PDF | Ctrl+Shift+E |
+| Compare the active file with its disk version | Ctrl+Shift+R |
 
-To use an existing hlatex service, launch `scrip --socket /path/to/service.sock paper/main.tex`. Set `--profile` to match the service if it uses a different toolchain.
+Switch between files in the project sidebar. The preview follows edits and keeps the last successful page visible if compilation fails. Open **Preferences** to change the theme, editor font, or preview behavior.
 
-## Build and contribute
+Ctrl+click a verified preview to jump to the corresponding source. After an interrupted session, reopen the project to restore local drafts of your unsaved changes.
+
+## Build from source
 
 Install Rust 1.92 or newer. On Debian or Ubuntu, install `build-essential pkg-config libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev`.
 
@@ -31,6 +52,9 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-Run `target/release/scrip --socket /path/to/service.sock paper/main.tex` or pass `--runtime-archive` and `--runsc` to host the engine in the editor. See [Contributing](CONTRIBUTING.md) for the live preview test.
+To use an existing hlatex service, run `target/release/scrip --socket /path/to/service.sock paper/main.tex` with `--profile` set to the service's toolchain. Pass `--runtime-archive` and `--runsc` to start the engine within Scrip. See [Contributing](CONTRIBUTING.md) for the live preview test.
 
-[Apache License 2.0](LICENSE).
+[releases]: https://github.com/MohamedElashri/scrip/releases/latest
+[ci]: https://github.com/MohamedElashri/scrip/actions/workflows/ci.yml
+[hlatex]: https://github.com/MohamedElashri/hlatex
+[requirements]: https://github.com/MohamedElashri/hlatex#install
