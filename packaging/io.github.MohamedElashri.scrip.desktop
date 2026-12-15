@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Scrip
+Comment=Edit LaTeX with live PDF preview
+Exec=scrip %f
+Icon=accessories-text-editor
+Terminal=false
+Categories=GTK;Office;Publishing;
+MimeType=text/x-tex;
+Keywords=LaTeX;TeX;PDF;

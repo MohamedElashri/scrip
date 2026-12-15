@@ -1,0 +1,31 @@
+@define-color accent_color #5350aa;
+@define-color accent_bg_color #5350aa;
+@define-color accent_fg_color #ffffff;
+@define-color scrip_sidebar #f2f1ef;
+@define-color scrip_paper #fffefd;
+@define-color scrip_canvas #e7e7ee;
+.scrip.light { background-color: @scrip_paper; }
+.scrip.dark { background-color: #1b1c25; }
+.scrip.dark .project { background-color: #22232e; }
+.scrip.dark .editor-pane, .scrip.dark .workspace-bar { background-color: #1b1c25; }
+.scrip.dark .preview-canvas { background-color: #171820; }
+.scrip.light .project { background-color: @scrip_sidebar; }
+.scrip.light .editor-pane, .scrip.light .workspace-bar { background-color: @scrip_paper; }
+.scrip.light .preview-canvas { background-color: @scrip_canvas; }
+.scrip .title { font-weight: 750; }
+.scrip .project { padding: 14px 9px; }
+.scrip .project-title { margin: 3px 8px 12px; font-size: 15px; font-weight: 700; }
+.scrip .file-list { background: transparent; }
+.scrip .file-list row { border-radius: 6px; padding: 7px 8px; }
+.scrip .file-list row:selected { background-color: alpha(@accent_color, 0.18); color: inherit; }
+.scrip button.suggested-action { background-image: none; background-color: #5350aa; color: #fff; }
+.scrip button.suggested-action:hover { background-color: #464399; }
+.scrip button.suggested-action:disabled { background-color: alpha(#5350aa, 0.42); }
+.scrip .toggle:checked { background-color: alpha(#716bd5, 0.22); color: inherit; }
+.scrip .workspace-bar entry { min-height: 23px; padding: 1px 5px; }
+.scrip .workspace-bar { padding: 5px 12px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.scrip .workspace-title { font-size: 13px; font-weight: 680; }
+.scrip-dialog switch:checked { background-image: none; background-color: #5350aa; color: #fff; }
+.scrip .preview-canvas picture { background: #fff; box-shadow: 0 2px 12px alpha(#000, 0.22); }
+.scrip .status-bar { padding: 4px 12px; min-height: 23px; border-top: 1px solid alpha(currentColor, 0.12); }
+.scrip .diagnostic { padding: 8px 12px; border-top: 1px solid alpha(currentColor, 0.12); }
