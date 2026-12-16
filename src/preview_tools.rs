@@ -90,8 +90,16 @@ impl Problems {
 
 pub(super) struct Marks {
     pager: Pager,
-    selected: PdfMatch,
+    selected: usize,
     hits: Vec<PdfMatch>,
+}
+
+impl Marks {
+    pub fn has_page(&self, page: usize) -> bool {
+        self.hits
+            .iter()
+            .any(|hit| hit.page == page && !hit.rectangles.is_empty())
+    }
 }
 
 impl Editor {
@@ -111,55 +119,104 @@ impl Editor {
         let weak = Rc::downgrade(self);
         self.mark_layer
             .set_draw_func(move |_, context, width, height| {
-                let Some(editor) = weak.upgrade() else { return };
-                let (Some(pager), marks, Some(picture)) = (
-                    editor.pager.get(),
-                    editor.marks.borrow(),
-                    editor.picture.paintable(),
-                ) else {
-                    return;
-                };
-                let Some(marks) = marks.as_ref().filter(|marks| {
-                    marks.pager.revision == pager.revision && marks.pager.snapshot == pager.snapshot
-                }) else {
-                    return;
-                };
-                let size = (
-                    f64::from(picture.intrinsic_width()),
-                    f64::from(picture.intrinsic_height()),
-                );
-                if size.0 <= 0.0 || size.1 <= 0.0 {
-                    return;
-                }
-                let scale = (f64::from(width) / size.0).min(f64::from(height) / size.1);
-                let left = (f64::from(width) - size.0 * scale) / 2.0;
-                let top = (f64::from(height) - size.1 * scale) / 2.0;
-                for hit in marks.hits.iter().filter(|hit| hit.page == pager.page) {
-                    let selected = hit.page == marks.selected.page
-                        && hit.x == marks.selected.x
-                        && hit.y == marks.selected.y;
-                    context.set_source_rgba(0.96, 0.58, 0.12, if selected { 0.48 } else { 0.28 });
-                    for rect in &hit.rectangles {
-                        context.rectangle(
-                            left + rect.x * scale,
-                            top + rect.y * scale,
-                            rect.width * scale,
-                            rect.height * scale,
-                        );
-                    }
-                    let _ = context.fill();
+                if let Some(editor) = weak.upgrade()
+                    && let Some(pager) = editor.pager.get()
+                {
+                    editor.paint_marks(context, pager.page, width, height);
                 }
             });
     }
 
-    pub(super) fn mark_search_hits(&self, pager: Pager, selected: &PdfMatch, hits: &[PdfMatch]) {
+    pub(super) fn paint_marks(
+        &self,
+        context: &gtk::cairo::Context,
+        page: usize,
+        width: i32,
+        height: i32,
+    ) {
+        let marks = self.marks.borrow();
+        let (Some(pager), Some(marks)) = (self.pager.get(), marks.as_ref()) else {
+            return;
+        };
+        if marks.pager.revision != pager.revision || marks.pager.snapshot != pager.snapshot {
+            return;
+        }
+        let picture = if self.strip_visible() {
+            self.strip
+                .current_texture(page)
+                .map(|texture| texture.upcast())
+        } else {
+            self.picture.paintable()
+        };
+        let Some(picture) = picture else { return };
+        let (w, h) = (
+            f64::from(picture.intrinsic_width()),
+            f64::from(picture.intrinsic_height()),
+        );
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let scale = (f64::from(width) / w).min(f64::from(height) / h);
+        let left = (f64::from(width) - w * scale) / 2.0;
+        let top = (f64::from(height) - h * scale) / 2.0;
+        for (index, hit) in marks
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| hit.page == page)
+        {
+            context.set_source_rgba(
+                0.96,
+                0.58,
+                0.12,
+                if index == marks.selected { 0.48 } else { 0.28 },
+            );
+            for rect in &hit.rectangles {
+                context.rectangle(
+                    left + rect.x * scale,
+                    top + rect.y * scale,
+                    rect.width * scale,
+                    rect.height * scale,
+                );
+            }
+            let _ = context.fill();
+        }
+    }
+
+    pub(super) fn mark_search_hits(
+        self: &Rc<Self>,
+        pager: Pager,
+        selected: &PdfMatch,
+        hits: &[PdfMatch],
+    ) {
+        let selected = hits
+            .iter()
+            .position(|hit| hit.page == selected.page && hit.x == selected.x && hit.y == selected.y)
+            .unwrap_or(0);
         self.marks.replace(Some(Marks {
             pager,
-            selected: selected.clone(),
+            selected,
             hits: hits.to_vec(),
         }));
         self.mark_layer.set_visible(true);
         self.mark_layer.queue_draw();
+        self.schedule_strip();
+    }
+
+    pub(super) fn step_pdf_match(self: &Rc<Self>, backwards: bool) -> bool {
+        let target = {
+            let mut active = self.marks.borrow_mut();
+            let Some(marks) = active.as_mut().filter(|marks| !marks.hits.is_empty()) else {
+                return false;
+            };
+            let count = marks.hits.len();
+            marks.selected = (marks.selected + if backwards { count - 1 } else { 1 }) % count;
+            let hit = &marks.hits[marks.selected];
+            (hit.page, hit.y)
+        };
+        self.mark_layer.queue_draw();
+        self.browse_at(target.0, Some(target.1));
+        true
     }
 
     pub(super) fn show_problems(self: &Rc<Self>) {

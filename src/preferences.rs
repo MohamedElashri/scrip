@@ -17,6 +17,7 @@ struct Controls {
     tab_width: gtk::SpinButton,
     indent_with_spaces: gtk::Switch,
     live_preview: gtk::Switch,
+    continuous_pdf: gtk::Switch,
 }
 
 impl Controls {
@@ -46,6 +47,7 @@ impl Controls {
 
         let preview = adw::PreferencesGroup::builder().title("Preview").build();
         let live_preview = toggle(&preview, "Live preview");
+        let continuous_pdf = toggle(&preview, "Continuous PDF scrolling");
         page.add(&preview);
 
         Self {
@@ -58,6 +60,7 @@ impl Controls {
             tab_width,
             indent_with_spaces,
             live_preview,
+            continuous_pdf,
         }
     }
 
@@ -78,6 +81,7 @@ impl Controls {
         self.indent_with_spaces
             .set_active(settings.indent_with_spaces);
         self.live_preview.set_active(settings.live_preview);
+        self.continuous_pdf.set_active(settings.continuous_pdf);
     }
 
     fn settings(&self) -> Settings {
@@ -99,6 +103,7 @@ impl Controls {
             tab_width: self.tab_width.value_as_int() as u32,
             indent_with_spaces: self.indent_with_spaces.is_active(),
             live_preview: self.live_preview.is_active(),
+            continuous_pdf: self.continuous_pdf.is_active(),
         }
     }
 }
@@ -149,6 +154,7 @@ pub fn show(
         &controls.highlight_current_line,
         &controls.indent_with_spaces,
         &controls.live_preview,
+        &controls.continuous_pdf,
     ] {
         let publish = publish.clone();
         switch.connect_active_notify(move |_| publish());

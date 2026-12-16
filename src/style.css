@@ -27,5 +27,7 @@
 .scrip .workspace-title { font-size: 13px; font-weight: 680; }
 .scrip-dialog switch:checked { background-image: none; background-color: #5350aa; color: #fff; }
 .scrip .preview-canvas picture { background: #fff; box-shadow: 0 2px 12px alpha(#000, 0.22); }
+.scrip .preview-canvas .pdf-sheet picture { box-shadow: none; }
+.scrip .preview-canvas .pdf-sheet label { color: #4a4b53; }
 .scrip .status-bar { padding: 4px 12px; min-height: 23px; border-top: 1px solid alpha(currentColor, 0.12); }
 .scrip .diagnostic { padding: 8px 12px; border-top: 1px solid alpha(currentColor, 0.12); }

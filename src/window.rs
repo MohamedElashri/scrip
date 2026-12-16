@@ -16,12 +16,15 @@ use hlatex::service::{HostedImage, PreviewPosition};
 #[cfg(test)]
 #[path = "editor_tests.rs"]
 mod editor_tests;
+#[path = "pdf_strip.rs"]
+mod pdf_strip;
 #[path = "preview_tools.rs"]
 mod preview_tools;
 #[path = "workspace_actions.rs"]
 mod workspace_actions;
 #[path = "workspace_navigation.rs"]
 mod workspace_navigation;
+use pdf_strip::{Strip, Zoom};
 use preview_tools::Marks;
 use sourceview::prelude::*;
 use tokio::sync::{mpsc, oneshot};
@@ -69,8 +72,10 @@ enum EngineMessage {
     LocalDraft(u64, LocalDraft, Option<DraftIdentity>),
     SavedPage(u64, Vec<u8>, oneshot::Sender<()>),
     RestoreDraft(u64, DraftIdentity, oneshot::Sender<bool>),
-    Browse(u64, usize, Option<f64>, Result<glib::Bytes, String>),
+    Browse(u64, u64, usize, Option<f64>, Result<glib::Bytes, String>),
+    StripPage(u64, u64, usize, Result<glib::Bytes, String>),
     Jump(
+        u64,
         u64,
         Pager,
         Option<(usize, f64)>,
@@ -139,6 +144,7 @@ pub struct Editor {
     next: gtk::Button,
     pager: Cell<Option<Pager>>,
     browsing: Cell<bool>,
+    source_lookup: Cell<u64>,
     batch_edit: Cell<bool>,
     spell_timer: RefCell<Option<glib::SourceId>>,
     spell_serial: Cell<u64>,
@@ -147,12 +153,14 @@ pub struct Editor {
     mark_layer: gtk::DrawingArea,
     marks: RefCell<Option<Marks>>,
     paper: gtk::Stack,
+    strip: Strip,
     empty: adw::StatusPage,
     preview_scroll: gtk::ScrolledWindow,
-    fit: gtk::Button,
+    zoom_button: gtk::MenuButton,
+    continuous_action: gio::SimpleAction,
     zoom_in: gtk::Button,
     zoom_out: gtk::Button,
-    zoom: Cell<f64>,
+    zoom: Cell<Zoom>,
     status: gtk::Label,
     position: gtk::Label,
     diagnostic: gtk::Button,
@@ -198,6 +206,11 @@ impl Editor {
             "theme",
             Some(glib::VariantTy::STRING),
             &settings.theme.name().to_variant(),
+        );
+        let continuous_action = gio::SimpleAction::new_stateful(
+            "continuous-pdf",
+            None,
+            &settings.continuous_pdf.to_variant(),
         );
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -283,6 +296,7 @@ impl Editor {
             .input_purpose(gtk::InputPurpose::Digits)
             .tooltip_text("Go to the page number you enter")
             .build();
+        page_input.update_property(&[gtk::accessible::Property::Label("Page number")]);
         let page_total = gtk::Label::new(None);
         page_box.append(&previous);
         page_box.append(&page_input);
@@ -295,14 +309,27 @@ impl Editor {
         live.set_tooltip_text(Some("Refresh preview as you edit"));
         let refresh = icon_button("view-refresh-symbolic", "Preview at cursor (Ctrl+Enter)");
         let zoom_out = icon_button("zoom-out-symbolic", "Zoom out");
-        let fit = icon_button("zoom-fit-best-symbolic", "Fit to width");
         let zoom_in = icon_button("zoom-in-symbolic", "Zoom in");
-        for control in [&refresh, &zoom_out, &fit, &zoom_in] {
-            preview_bar.append(control);
-        }
+        let zoom_button = gtk::MenuButton::builder()
+            .label("100%")
+            .tooltip_text("PDF view options")
+            .build();
+        let view_menu = gio::Menu::new();
+        view_menu.append(Some("Fit Width"), Some("win.pdf-fit-width"));
+        view_menu.append(Some("Fit Page"), Some("win.pdf-fit-page"));
+        view_menu.append(Some("Actual Size"), Some("win.pdf-actual-size"));
+        let layout_menu = gio::Menu::new();
+        layout_menu.append(Some("Continuous Scrolling"), Some("win.continuous-pdf"));
+        view_menu.append_section(None, &layout_menu);
+        zoom_button.set_menu_model(Some(&view_menu));
+        preview_bar.append(&refresh);
+        preview_bar.append(&zoom_out);
+        preview_bar.append(&zoom_button);
+        preview_bar.append(&zoom_in);
         preview_bar.append(&live);
         let preview_quality = gtk::Label::new(None);
         preview_quality.add_css_class("dim-label");
+        preview_quality.set_xalign(0.0);
         preview_quality.set_margin_end(6);
         preview_bar.insert_child_after(&preview_quality, Some(&page_title));
         let picture = gtk::Picture::new();
@@ -322,6 +349,7 @@ impl Editor {
         preview.add_overlay(&mark_layer);
         let preview_scroll = gtk::ScrolledWindow::builder()
             .child(&preview)
+            .focusable(true)
             .vexpand(true)
             .hexpand(true)
             .build();
@@ -331,8 +359,12 @@ impl Editor {
             .description("Open a LaTeX project to see its compiled page here.")
             .build();
         let paper = gtk::Stack::new();
+        let strip = Strip::new();
         paper.add_named(&empty, Some("empty"));
         paper.add_named(&preview_scroll, Some("page"));
+        paper.add_named(&strip.scroll, Some("document"));
+        paper.set_hhomogeneous(false);
+        paper.set_vhomogeneous(false);
         paper.add_css_class("preview-canvas");
         let preview_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         preview_panel.append(&preview_bar);
@@ -408,6 +440,7 @@ impl Editor {
             next,
             pager: Cell::new(None),
             browsing: Cell::new(false),
+            source_lookup: Cell::new(0),
             batch_edit: Cell::new(false),
             spell_timer: RefCell::default(),
             spell_serial: Cell::new(0),
@@ -416,12 +449,14 @@ impl Editor {
             mark_layer,
             marks: RefCell::default(),
             paper,
+            strip,
             empty,
             preview_scroll,
-            fit,
+            zoom_button,
+            continuous_action,
             zoom_in,
             zoom_out,
-            zoom: Cell::new(0.0),
+            zoom: Cell::new(Zoom::Width),
             status,
             position,
             diagnostic,
@@ -495,6 +530,26 @@ impl Editor {
         self.action(app, "document-spelling", &[], Self::document_spelling);
         self.action(app, "quick-open", &["<Primary>p"], Self::quick_open);
         self.action(app, "find-pdf", &["<Primary><Shift>f"], Self::show_pdf_find);
+        self.action(app, "pdf-fit-width", &[], |editor| {
+            editor.change_zoom(Zoom::Width)
+        });
+        self.action(app, "pdf-fit-page", &[], |editor| {
+            editor.change_zoom(Zoom::Page)
+        });
+        self.action(app, "pdf-actual-size", &[], |editor| {
+            editor.change_zoom(Zoom::Scale(1.0))
+        });
+        self.continuous_action.connect_activate({
+            let weak = Rc::downgrade(self);
+            move |_, _| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.change_settings(|settings| {
+                        settings.continuous_pdf = !settings.continuous_pdf
+                    });
+                }
+            }
+        });
+        self.window.add_action(&self.continuous_action);
         self.action(app, "problems", &["<Primary><Shift>m"], Self::show_problems);
         self.action(app, "open-verified-pdf", &[], Self::open_verified_in_viewer);
         self.action(app, "complete-key", &["<Primary>space"], |editor| {
@@ -604,6 +659,7 @@ impl Editor {
         self.configure_navigation();
         self.configure_file_menu();
         self.configure_preview_tools();
+        self.configure_strip();
         adw::StyleManager::default().connect_dark_notify({
             let weak = Rc::downgrade(self);
             move |manager| {
@@ -643,11 +699,24 @@ impl Editor {
         self.page_input.connect_activate({
             let weak = Rc::downgrade(self);
             move |entry| {
-                if let Some(editor) = weak.upgrade() {
-                    if let Ok(page) = entry.text().parse() {
+                if let Some(editor) = weak.upgrade()
+                    && let Some(pager) = editor.pager.get()
+                {
+                    if let Some(page) = entry
+                        .text()
+                        .parse()
+                        .ok()
+                        .filter(|page| (1..=pager.count).contains(page))
+                    {
+                        if editor.strip_visible() {
+                            editor.strip.scroll.grab_focus();
+                        } else {
+                            editor.preview_scroll.grab_focus();
+                        }
                         editor.browse(page);
                     } else {
-                        editor.update_pager();
+                        entry.set_text(&pager.page.to_string());
+                        entry.select_region(0, -1);
                     }
                 }
             }
@@ -660,40 +729,28 @@ impl Editor {
                 }
             }
         });
-        for (button, change) in [
-            (&self.zoom_in, 1.25),
-            (&self.zoom_out, 0.8),
-            (&self.fit, 0.0),
-        ] {
+        for (button, change) in [(&self.zoom_in, 1.25), (&self.zoom_out, 0.8)] {
             button.connect_clicked({
                 let weak = Rc::downgrade(self);
                 move |_| {
                     if let Some(editor) = weak.upgrade() {
-                        let zoom = if editor.zoom.get() == 0.0 {
-                            editor.fit_scale()
-                        } else {
-                            editor.zoom.get()
-                        };
-                        editor.zoom.set(if change == 0.0 {
-                            0.0
-                        } else {
-                            (zoom * change).clamp(0.15, 3.0)
-                        });
-                        editor.resize_page();
+                        editor.step_zoom(change);
                     }
                 }
             });
         }
-        self.preview_scroll.hadjustment().connect_page_size_notify({
+        for adjustment in [
+            self.preview_scroll.hadjustment(),
+            self.preview_scroll.vadjustment(),
+        ] {
             let weak = Rc::downgrade(self);
-            move |_| {
-                if let Some(editor) = weak.upgrade()
-                    && editor.zoom.get() == 0.0
-                {
+            adjustment.connect_page_size_notify(move |_| {
+                if let Some(editor) = weak.upgrade().filter(|editor| !editor.strip_visible()) {
                     editor.resize_page();
                 }
-            }
-        });
+            });
+        }
+        self.configure_pdf_input();
         self.diagnostic.connect_clicked({
             let weak = Rc::downgrade(self);
             move |_| {
@@ -826,6 +883,11 @@ impl Editor {
                     self.status.set_text("Live preview paused");
                 }
             }
+        }
+        if previous.continuous_pdf != settings.continuous_pdf {
+            self.continuous_action
+                .set_state(&settings.continuous_pdf.to_variant());
+            self.switch_pdf_layout(settings.continuous_pdf);
         }
         settings.save()
     }
@@ -1009,6 +1071,7 @@ impl Editor {
             ..Workspace::default()
         };
         self.picture.set_paintable(gdk::Paintable::NONE);
+        self.strip.reset();
         self.last_verified.take();
         self.preview_quality.set_text("");
         self.navigation.problems.clear();
@@ -1610,8 +1673,10 @@ impl Editor {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.pager.set(None);
+        self.strip.cancel();
         if self.marks.borrow_mut().take().is_some() {
             self.mark_layer.set_visible(false);
+            self.strip.clear_marks();
         }
         self.browsing.set(false);
         self.update_pager();
@@ -2082,6 +2147,12 @@ impl Editor {
                                 count,
                             };
                             let previous = self.pager.replace(Some(pager));
+                            if self.settings.borrow().continuous_pdf
+                                && let Some(texture) =
+                                    self.picture.paintable().and_downcast::<gdk::Texture>()
+                            {
+                                self.show_strip(pager, texture);
+                            }
                             self.update_pager();
                             if previous.is_none_or(|current| {
                                 current.revision != pager.revision
@@ -2127,8 +2198,13 @@ impl Editor {
                 self.empty
                     .set_description(Some("See the build message below."));
             }
-            EngineMessage::Browse(generation, page, match_y, result)
-                if generation == self.generation.get() =>
+            EngineMessage::StripPage(generation, serial, page, result)
+                if generation == self.generation.get() && serial == self.strip.serial() =>
+            {
+                self.strip_page(page, result);
+            }
+            EngineMessage::Browse(generation, serial, page, match_y, result)
+                if generation == self.generation.get() && serial == self.strip.serial() =>
             {
                 self.browsing.set(false);
                 match result.and_then(|png| self.show_page(png).map_err(|error| error.to_string()))
@@ -2160,8 +2236,12 @@ impl Editor {
                 }
                 self.update_pager();
             }
-            EngineMessage::Jump(generation, pager, reveal, result)
-                if generation == self.generation.get() && self.pager.get() == Some(pager) =>
+            EngineMessage::Jump(generation, serial, pager, reveal, result)
+                if generation == self.generation.get()
+                    && serial == self.source_lookup.get()
+                    && self.pager.get().is_some_and(|active| {
+                        active.revision == pager.revision && active.snapshot == pager.snapshot
+                    }) =>
             {
                 match result {
                     Ok(Some(location)) => {
@@ -2304,10 +2384,15 @@ impl Editor {
     }
 
     fn update_pager(&self) {
-        self.page_box.set_visible(self.pager.get().is_some());
-        if let Some(pager) = self.pager.get() {
+        let pager = self.pager.get();
+        self.page_box.set_visible(pager.is_some());
+        self.page_title.set_visible(pager.is_none());
+        self.preview_quality.set_hexpand(pager.is_some());
+        if let Some(pager) = pager {
             let ready = !self.browsing.get();
-            self.page_input.set_text(&pager.page.to_string());
+            if self.page_input.focus_child().is_none() {
+                self.page_input.set_text(&pager.page.to_string());
+            }
             self.page_total.set_text(&format!("/ {}", pager.count));
             self.previous.set_sensitive(ready && pager.page > 1);
             self.next.set_sensitive(ready && pager.page < pager.count);
@@ -2315,16 +2400,20 @@ impl Editor {
         }
     }
 
-    fn browse(&self, page: usize) {
+    fn browse(self: &Rc<Self>, page: usize) {
         self.browse_at(page, None);
     }
 
-    fn browse_at(&self, page: usize, match_y: Option<f64>) {
+    fn browse_at(self: &Rc<Self>, page: usize, match_y: Option<f64>) {
         let Some(pager) = self.pager.get() else {
             return;
         };
-        if self.browsing.get() || !(1..=pager.count).contains(&page) {
+        if !(1..=pager.count).contains(&page) || self.browsing.get() {
             self.update_pager();
+            return;
+        }
+        if self.strip_visible() {
+            self.jump_in_strip(page, match_y);
             return;
         }
         if page == pager.page {
@@ -2334,6 +2423,10 @@ impl Editor {
             self.update_pager();
             return;
         }
+        self.request_single_page(pager, page, match_y);
+    }
+
+    fn request_single_page(&self, pager: Pager, page: usize, match_y: Option<f64>) {
         let Some(project) = self.workspace.borrow().project.clone() else {
             return;
         };
@@ -2342,6 +2435,7 @@ impl Editor {
         self.status.set_text("Rendering page…");
         self.diagnostic.set_visible(false);
         let generation = self.generation.get();
+        let serial = self.strip.serial();
         let connection = self.active_connection();
         let events = self.events.clone();
         self.runtime.spawn(async move {
@@ -2359,18 +2453,16 @@ impl Editor {
                 Ok(glib::Bytes::from_owned(bytes))
             }
             .await;
-            let _ = events.send(EngineMessage::Browse(generation, page, match_y, result));
+            let _ = events.send(EngineMessage::Browse(
+                generation, serial, page, match_y, result,
+            ));
         });
     }
 
     fn scroll_to_match(&self, y: f64) {
         let adjustment = self.preview_scroll.vadjustment();
-        let scale = if self.zoom.get() == 0.0 {
-            self.fit_scale()
-        } else {
-            self.zoom.get()
-        };
-        adjustment.set_value(y * scale - adjustment.page_size() / 2.0);
+        let scale = self.single_scale();
+        adjustment.set_value(20.0 + y * scale - adjustment.page_size() / 2.0);
     }
 
     fn report_build_error(&self, error: BuildError) {
@@ -2457,20 +2549,16 @@ impl Editor {
         if self.browsing.get() {
             return;
         }
-        let image_width = f64::from(texture.intrinsic_width());
-        let image_height = f64::from(texture.intrinsic_height());
-        if image_width <= 0.0 || image_height <= 0.0 {
-            return;
+        if let Some((x, y)) = page_position(&self.picture, &texture, x, y) {
+            let position = PreviewPosition {
+                revision: pager.revision,
+                snapshot: pager.snapshot,
+                page: pager.page,
+                x,
+                y,
+            };
+            self.lookup_source(&project.scope, pager, position, false);
         }
-        let width = f64::from(self.picture.width());
-        let height = f64::from(self.picture.height());
-        let scale = (width / image_width).min(height / image_height);
-        let x = (x - (width - image_width * scale) / 2.0) / scale;
-        let y = (y - (height - image_height * scale) / 2.0) / scale;
-        if !(0.0..image_width).contains(&x) || !(0.0..image_height).contains(&y) {
-            return;
-        }
-        self.lookup_source(&project.scope, pager, pager.page, x, y, false);
     }
 
     fn show_pdf_find(self: &Rc<Self>) {
@@ -2507,82 +2595,179 @@ impl Editor {
                 };
                 editor.mark_search_hits(active, hit, hits);
                 if source {
-                    editor.lookup_source(&scope, active, hit.page, hit.x, hit.y, true);
+                    let position = PreviewPosition {
+                        revision: active.revision,
+                        snapshot: active.snapshot,
+                        page: hit.page,
+                        x: hit.x,
+                        y: hit.y,
+                    };
+                    editor.lookup_source(&scope, active, position, true);
                 } else {
                     editor.browse_at(hit.page, Some(hit.y));
-                    editor.preview_scroll.grab_focus();
+                    if editor.strip_visible() {
+                        editor.strip.scroll.grab_focus();
+                    } else {
+                        editor.preview_scroll.grab_focus();
+                    }
                 }
             },
         );
     }
 
-    fn lookup_source(
-        &self,
-        project: &str,
-        pager: Pager,
-        page: usize,
-        x: f64,
-        y: f64,
-        reveal: bool,
-    ) {
+    fn lookup_source(&self, project: &str, pager: Pager, position: PreviewPosition, reveal: bool) {
         let generation = self.generation.get();
+        let serial = self.source_lookup.get() + 1;
+        self.source_lookup.set(serial);
         let connection = self.active_connection();
         let events = self.events.clone();
         let project = project.to_owned();
+        let reveal = reveal.then_some((position.page, position.y));
         self.runtime.spawn(async move {
             let result = async {
                 let socket = connection.ready().await?;
-                client::verified_source(
-                    socket,
-                    &project,
-                    PreviewPosition {
-                        revision: pager.revision,
-                        snapshot: pager.snapshot,
-                        page,
-                        x,
-                        y,
-                    },
-                )
-                .await
-                .map_err(|error| error.message)
+                client::verified_source(socket, &project, position)
+                    .await
+                    .map_err(|error| error.message)
             }
             .await;
             let _ = events.send(EngineMessage::Jump(
-                generation,
-                pager,
-                reveal.then_some((page, y)),
-                result,
+                generation, serial, pager, reveal, result,
             ));
         });
     }
 
     fn preview_controls(&self, ready: bool) {
-        for button in [&self.fit, &self.zoom_in, &self.zoom_out] {
+        self.zoom_button.set_sensitive(ready);
+        for button in [&self.zoom_in, &self.zoom_out] {
             button.set_sensitive(ready);
         }
         self.refresh
             .set_sensitive(self.workspace.borrow().project.is_some());
     }
 
-    fn fit_scale(&self) -> f64 {
-        let width = self
-            .picture
-            .paintable()
-            .map_or(800, |page| page.intrinsic_width())
-            .max(1);
-        let available = (self.preview_scroll.width() - 42).max(100);
-        (f64::from(available) / f64::from(width)).min(1.0)
+    fn single_scale(&self) -> f64 {
+        let size = self.picture.paintable().map_or((800, 1100), |page| {
+            (page.intrinsic_width(), page.intrinsic_height())
+        });
+        let viewport = (self.preview_scroll.width(), self.preview_scroll.height());
+        self.zoom.get().scale(size, viewport)
+    }
+
+    fn step_zoom(self: &Rc<Self>, change: f64) {
+        let scale = self
+            .strip
+            .scale()
+            .filter(|_| self.strip_visible())
+            .unwrap_or_else(|| self.single_scale());
+        self.change_zoom(Zoom::Scale((scale * change).clamp(0.10, 4.0)));
+    }
+
+    fn change_zoom(self: &Rc<Self>, zoom: Zoom) {
+        self.zoom.set(zoom);
+        if self.strip_visible() {
+            self.reflow_strip();
+            self.schedule_strip();
+        } else {
+            self.resize_page();
+        }
+    }
+
+    fn switch_pdf_layout(self: &Rc<Self>, continuous: bool) {
+        let Some(pager) = self.pager.get() else {
+            return;
+        };
+        if continuous == self.strip_visible() {
+            return;
+        }
+        self.browsing.set(false);
+        if continuous {
+            if let Some(texture) = self.picture.paintable().and_downcast::<gdk::Texture>() {
+                self.show_strip(pager, texture);
+            }
+        } else {
+            let texture = self.strip.current_texture(pager.page);
+            self.strip.reset();
+            self.paper.set_visible_child_name("page");
+            if let Some(texture) = texture {
+                self.present_texture(&texture);
+                self.preview_scroll.vadjustment().set_value(0.0);
+                self.mark_layer.queue_draw();
+            } else {
+                self.request_single_page(pager, pager.page, None);
+            }
+        }
+        self.update_pager();
+    }
+
+    fn configure_pdf_input(self: &Rc<Self>) {
+        for scroll in [&self.preview_scroll, &self.strip.scroll] {
+            let wheel = gtk::EventControllerScroll::new(
+                gtk::EventControllerScrollFlags::VERTICAL
+                    | gtk::EventControllerScrollFlags::DISCRETE,
+            );
+            wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = Rc::downgrade(self);
+            wheel.connect_scroll(move |controller, _, dy| {
+                if controller
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK)
+                    && let Some(editor) = weak.upgrade()
+                {
+                    if dy != 0.0 {
+                        editor.step_zoom(if dy < 0.0 { 1.1 } else { 1.0 / 1.1 });
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            scroll.add_controller(wheel);
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = Rc::downgrade(self);
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                let Some(editor) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+                if key == gdk::Key::F3
+                    && editor.step_pdf_match(modifiers.contains(gdk::ModifierType::SHIFT_MASK))
+                {
+                    return glib::Propagation::Stop;
+                }
+                if control {
+                    match key {
+                        gdk::Key::plus | gdk::Key::equal => editor.step_zoom(1.25),
+                        gdk::Key::minus => editor.step_zoom(0.8),
+                        gdk::Key::_0 => editor.change_zoom(Zoom::Scale(1.0)),
+                        _ => return glib::Propagation::Proceed,
+                    }
+                } else {
+                    let Some(pager) = editor.pager.get() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    let page = match key {
+                        gdk::Key::Left => pager.page.saturating_sub(1),
+                        gdk::Key::Right => pager.page + 1,
+                        gdk::Key::Home => 1,
+                        gdk::Key::End => pager.count,
+                        _ => return glib::Propagation::Proceed,
+                    };
+                    editor.browse(page);
+                }
+                glib::Propagation::Stop
+            });
+            scroll.add_controller(keys);
+        }
     }
 
     fn resize_page(&self) {
         let Some(page) = self.picture.paintable() else {
             return;
         };
-        let scale = if self.zoom.get() == 0.0 {
-            self.fit_scale()
-        } else {
-            self.zoom.get()
-        };
+        let scale = self.single_scale();
+        self.zoom_button
+            .set_label(&format!("{:.0}%", scale * 100.0));
         let width = (f64::from(page.intrinsic_width()) * scale).round() as i32;
         let height = (f64::from(page.intrinsic_height()) * scale).round() as i32;
         self.picture.set_can_shrink(true);
@@ -2598,6 +2783,25 @@ impl Editor {
             theme::style_buffer(&document.buffer, dark);
         }
     }
+}
+
+fn page_position(
+    picture: &gtk::Picture,
+    page: &gdk::Paintable,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    let image_width = f64::from(page.intrinsic_width());
+    let image_height = f64::from(page.intrinsic_height());
+    let width = f64::from(picture.width());
+    let height = f64::from(picture.height());
+    if image_width <= 0.0 || image_height <= 0.0 || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let scale = (width / image_width).min(height / image_height);
+    let x = (x - (width - image_width * scale) / 2.0) / scale;
+    let y = (y - (height - image_height * scale) / 2.0) / scale;
+    ((0.0..image_width).contains(&x) && (0.0..image_height).contains(&y)).then_some((x, y))
 }
 
 impl Drop for Editor {

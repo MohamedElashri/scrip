@@ -92,10 +92,11 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     editor.open_project(&path);
     let verified = || editor.status.text().starts_with("Preview verified");
     assert!(
-        wait_for(
-            || (verified() && editor.picture.is_mapped() && editor.picture.width() > 0)
-                || editor.diagnostic.is_visible()
-        ) && verified(),
+        wait_for(|| (verified()
+            && editor.strip.scroll.is_mapped()
+            && editor.strip.current_texture(1).is_some())
+            || editor.diagnostic.is_visible())
+            && verified(),
         "{} ({:?})",
         editor.status.text(),
         editor.diagnostic.label(),
@@ -103,6 +104,7 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     let initial = preview(&editor);
     let active = editor.pager.get().unwrap();
     assert_eq!(editor.preview_quality.text(), "Verified");
+    check_continuous_pdf(&editor);
     let scope = editor
         .workspace
         .borrow()
@@ -112,6 +114,10 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         .scope
         .clone();
     check_pdf_search(&editor);
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.continuous-pdf", None).unwrap();
+    assert!(wait_for(
+        || editor.picture.is_mapped() && editor.picture.width() > 0
+    ));
     let mapped = worker
         .block_on(async {
             let socket = editor.connection.ready().await.unwrap();
@@ -296,6 +302,7 @@ fn check_accelerated_chapter(editor: &std::rc::Rc<Editor>) {
         "A sentence to typeset before the edit.\\par\n".repeat(90)
     );
     fs::write(&last, &original).unwrap();
+    editor.change_settings(|settings| settings.continuous_pdf = true);
     editor.open_project(&root);
     editor.live.set_active(true);
     assert!(wait_for(
@@ -319,7 +326,9 @@ fn check_accelerated_chapter(editor: &std::rc::Rc<Editor>) {
         || editor.checkpoint.get() == super::CheckpointStatus::Fast
     ));
     assert_eq!(editor.preview_quality.text(), "Draft");
+    assert!(!editor.strip_visible());
     assert!(wait_for(|| editor.pager.get().is_some()));
+    assert!(editor.strip_visible());
     assert_eq!(fs::read_to_string(&last).unwrap(), original);
 }
 
@@ -348,7 +357,32 @@ fn search_widgets(dialog: &gtk::Dialog) -> (gtk::SearchEntry, gtk::ListBox) {
     )
 }
 
-fn check_pdf_search(editor: &Editor) {
+fn check_continuous_pdf(editor: &std::rc::Rc<Editor>) {
+    let vertical = editor.strip.scroll.vadjustment();
+    assert!(wait_for(|| vertical.upper() > vertical.page_size()));
+    vertical.set_value(vertical.upper() - vertical.page_size());
+    assert!(wait_for(|| editor
+        .pager
+        .get()
+        .is_some_and(|pager| pager.page == 2)
+        && editor.strip.current_texture(2).is_some()));
+    assert_eq!(editor.page_input.text(), "2");
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.pdf-actual-size", None).unwrap();
+    assert!(wait_for(|| editor.zoom_button.label().as_deref()
+        == Some("100%")
+        && editor.pager.get().is_some_and(|pager| pager.page == 2)));
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.pdf-fit-page", None).unwrap();
+    assert!(wait_for(|| editor.zoom_button.label().as_deref()
+        != Some("100%")
+        && editor.pager.get().is_some_and(|pager| pager.page == 2)));
+    editor.browse(1);
+    assert!(wait_for(|| editor
+        .pager
+        .get()
+        .is_some_and(|pager| pager.page == 1)));
+}
+
+fn check_pdf_search(editor: &std::rc::Rc<Editor>) {
     gtk::prelude::WidgetExt::activate_action(&editor.window, "win.find-pdf", None).unwrap();
     let dialog = dialog("Find in PDF");
     let (entry, list) = search_widgets(&dialog);
@@ -371,12 +405,14 @@ fn check_pdf_search(editor: &Editor) {
     assert!(wait_for(|| editor
         .pager
         .get()
-        .is_some_and(|pager| pager.page == 2)));
+        .is_some_and(|pager| pager.page == 2)
+        && editor.strip.current_texture(2).is_some()));
     editor.browse(1);
     assert!(wait_for(|| editor
         .pager
         .get()
-        .is_some_and(|pager| pager.page == 1)));
+        .is_some_and(|pager| pager.page == 1)
+        && editor.strip.current_texture(1).is_some()));
 }
 
 fn check_project_search_and_file_actions(editor: &std::rc::Rc<Editor>) {

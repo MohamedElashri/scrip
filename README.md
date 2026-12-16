@@ -49,7 +49,9 @@ Use **Open Project Folder** and choose the main source on the first visit. **Pro
 
 Project search includes unsaved buffers and shows a replacement preview before applying edits. **Outline** jumps to document headings, and **Problems** links build messages to source when a location is available. Use **Build Diagnostics** to copy technical details for an issue report.
 
-The preview identifies draft, verified, saved, and previous pages. Search the verified PDF to highlight matches, or Ctrl+click a verified page to jump to source. Open the PDF in your system viewer from the app menu. **Export PDF** remembers the last destination for each project.
+Verified PDFs scroll continuously. Enter a page number to jump directly to it, or use Home, End, and the arrow keys while the preview has focus. The zoom menu offers **Fit Width**, **Fit Page**, **Actual Size**, and single-page mode. Ctrl+scroll zooms the preview.
+
+Search the verified PDF to highlight matches, then use F3 and Shift+F3 in the preview to cycle through them. Ctrl+click a verified page to jump to source. Open the PDF in your system viewer from the app menu. **Export PDF** remembers the last destination for each project.
 
 The Linux release warms the active chapter for faster draft previews when eligible. XeLaTeX verifies the complete document and produces the exported PDF.
 

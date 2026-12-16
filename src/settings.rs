@@ -24,6 +24,7 @@ pub struct Settings {
     pub tab_width: u32,
     pub indent_with_spaces: bool,
     pub live_preview: bool,
+    pub continuous_pdf: bool,
 }
 
 impl Default for Settings {
@@ -38,6 +39,7 @@ impl Default for Settings {
             tab_width: 4,
             indent_with_spaces: false,
             live_preview: true,
+            continuous_pdf: true,
         }
     }
 }
@@ -132,6 +134,7 @@ mod tests {
             tab_width: 2,
             indent_with_spaces: true,
             live_preview: false,
+            continuous_pdf: false,
         };
         saved.write(directory.path()).unwrap();
         assert_eq!(Settings::read(directory.path()).unwrap(), saved);
