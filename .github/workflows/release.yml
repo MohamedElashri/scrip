@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev
+      - run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev-bin libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev
       - run: rustup toolchain install 1.92.0 --profile minimal --component rust-docs
       - run: rustup default 1.92.0
       - run: cargo build --release --locked --features texyon-preview
@@ -28,7 +28,8 @@ jobs:
         run: |
           manifest=$(cargo metadata --locked --format-version 1 |
             jq -er '.packages[] | select(.name == "hlatex") | .manifest_path')
-          "$(dirname "$manifest")/packaging/package-release.sh" scrip "$GITHUB_REF_NAME" dist
+          engine=$(dirname "$manifest")
+          "$engine/packaging/package-release.sh" scrip "$GITHUB_REF_NAME" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release
@@ -41,6 +42,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
           name: release
@@ -50,5 +54,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd dist && sha256sum --strict --check SHA256SUMS)
+          version=${GITHUB_REF_NAME#v}
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v version="$version" '
+            $0 == "## " version { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md >"$notes"
+          grep -q '[^[:space:]]' "$notes"
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "Scrip ${GITHUB_REF_NAME#v}"
+            --verify-tag --latest --notes-file "$notes" --title "Scrip $version"

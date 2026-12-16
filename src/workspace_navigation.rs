@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,8 +10,9 @@ use hlatex::model::Location;
 use sourceview::prelude::ViewExt;
 
 use super::preview_tools::Problems;
-use super::{Editor, EngineMessage, Project, source_text};
-use crate::navigation::{self, Choice, Destination, History, Outline, Recent};
+use super::{Editor, EngineMessage, PreviewScope, Project, ProjectFiles, source_text};
+use crate::engine::indexable_path;
+use crate::navigation::{self, Choice, Destination, History, Outline, Recent, RecentPdf};
 use crate::project_index::Index;
 
 pub(super) struct Navigation {
@@ -20,6 +21,7 @@ pub(super) struct Navigation {
     pub index: Rc<RefCell<Index>>,
     pub panel: gtk::Stack,
     pub switcher: gtk::StackSwitcher,
+    pub recent_menu: gio::Menu,
     history: RefCell<History>,
     serial: Cell<u64>,
     changed: RefCell<BTreeSet<String>>,
@@ -27,7 +29,7 @@ pub(super) struct Navigation {
     update: RefCell<Option<glib::SourceId>>,
     refresh: RefCell<Option<glib::SourceId>>,
     save_position: RefCell<Option<glib::SourceId>>,
-    monitors: RefCell<Vec<gio::FileMonitor>>,
+    monitors: RefCell<BTreeMap<PathBuf, gio::FileMonitor>>,
 }
 
 impl Navigation {
@@ -59,12 +61,13 @@ impl Navigation {
             .stack(&panel)
             .halign(gtk::Align::Center)
             .build();
-        Self {
+        let navigation = Self {
             outline,
             problems,
             index: Rc::default(),
             panel,
             switcher,
+            recent_menu: gio::Menu::new(),
             history: RefCell::new(History::load()),
             serial: Cell::new(0),
             changed: RefCell::default(),
@@ -73,7 +76,9 @@ impl Navigation {
             refresh: RefCell::default(),
             save_position: RefCell::default(),
             monitors: RefCell::default(),
-        }
+        };
+        navigation.refresh_recent_menu();
+        navigation
     }
 
     fn clear(&self) {
@@ -89,8 +94,33 @@ impl Navigation {
         self.outline.populate(Vec::new());
     }
 
-    pub fn position(&self, root: &Path) -> Option<Location> {
-        self.history.borrow().position(root)
+    pub fn recent(&self, root: &Path) -> Option<Recent> {
+        self.history.borrow().recent(root).cloned()
+    }
+
+    fn refresh_recent_menu(&self) {
+        let history = self.history.borrow();
+        let projects: Vec<_> = history
+            .available()
+            .map(|recent| (recent, recent.name()))
+            .collect();
+        self.recent_menu.remove_all();
+        for (recent, name) in &projects {
+            let label = if projects.iter().filter(|(_, other)| other == name).count() > 1 {
+                format!("{name} · {}", recent.root.display())
+            } else {
+                name.clone()
+            };
+            let item = gio::MenuItem::new(Some(&label), None);
+            item.set_action_and_target_value(
+                Some("win.open-recent-project"),
+                Some(&gio::File::for_path(&recent.root).uri().to_variant()),
+            );
+            self.recent_menu.append_item(&item);
+        }
+        if projects.is_empty() {
+            self.recent_menu.append(Some("No recent projects"), None);
+        }
     }
 }
 
@@ -139,12 +169,34 @@ impl Editor {
         };
         let buffer = &workspace.documents[path].buffer;
         let cursor = buffer.iter_at_mark(&buffer.get_insert());
-        let _ = self.navigation.history.borrow_mut().record(Recent {
-            root: project.directory.join(&project.root),
+        let root = project.directory.join(&project.root);
+        let mut history = self.navigation.history.borrow_mut();
+        let order_changed = history
+            .entries()
+            .next()
+            .is_none_or(|recent| recent.root != root);
+        let pdf = self
+            .pager
+            .get()
+            .filter(|pager| !pager.draft)
+            .zip(self.verified_source.get())
+            .map(|(pager, snapshot)| RecentPdf {
+                snapshot,
+                page: pager.page,
+                secondary: pager.scope == PreviewScope::Secondary,
+            })
+            .or_else(|| history.recent(&root).and_then(|recent| recent.pdf));
+        let recorded = history.record(Recent {
+            root,
             file: path.clone(),
             line: cursor.line() as u32 + 1,
             column: cursor.line_offset() as u32 + 1,
+            pdf,
         });
+        drop(history);
+        if order_changed && recorded.is_ok() {
+            self.navigation.refresh_recent_menu();
+        }
     }
 
     pub(super) fn schedule_position(self: &Rc<Self>) {
@@ -165,29 +217,29 @@ impl Editor {
             )));
     }
 
-    pub(super) fn start_project_index(self: &Rc<Self>, project: Project, paths: Vec<String>) {
+    pub(super) fn start_project_index(self: &Rc<Self>, project: Project, files: ProjectFiles) {
         self.navigation.clear();
-        self.scan_project(project, Some(paths));
+        self.scan_project(project, Some(files));
     }
 
-    fn scan_project(&self, project: Project, paths: Option<Vec<String>>) {
+    fn scan_project(&self, project: Project, files: Option<ProjectFiles>) {
         let serial = self.navigation.serial.get() + 1;
         self.navigation.serial.set(serial);
         let events = self.events.clone();
         self.runtime.spawn_blocking(move || {
-            let paths = match paths {
-                Some(paths) => paths,
+            let files = match files {
+                Some(files) => files,
                 None => match project.files() {
-                    Ok(paths) => paths,
+                    Ok(files) => files,
                     Err(_) => return,
                 },
             };
-            let index = Index::scan(&project.directory, &paths);
-            let _ = events.send(EngineMessage::IndexScanned(serial, paths, index));
+            let index = Index::scan(&project.directory, &files.sources);
+            let _ = events.send(EngineMessage::IndexScanned(serial, files, index));
         });
     }
 
-    pub(super) fn index_scanned(self: &Rc<Self>, serial: u64, paths: Vec<String>, index: Index) {
+    pub(super) fn index_scanned(self: &Rc<Self>, serial: u64, files: ProjectFiles, index: Index) {
         if self.navigation.serial.get() != serial {
             return;
         }
@@ -196,65 +248,104 @@ impl Editor {
             .index
             .borrow_mut()
             .merge_scan(index, &self.navigation.changed.borrow());
-        let files_changed = *self.rows.borrow() != paths;
-        if files_changed {
-            self.files.populate(&paths);
+        if *self.rows.borrow() != files.sources {
+            self.files.populate(&files.sources);
             if let Some(path) = self.workspace.borrow().active.as_deref() {
                 self.files.select(path);
             }
         }
-        if (files_changed || self.navigation.monitors.borrow().is_empty())
-            && let Some(project) = self.workspace.borrow().project.as_ref()
-        {
-            self.watch_project_files(project, &paths);
+        if let Some(project) = self.workspace.borrow().project.as_ref() {
+            self.watch_project_files(project, &files.directories);
         }
-        self.rows.replace(paths);
+        self.rows.replace(files.sources);
         self.update_outline();
     }
 
-    fn watch_project_files(self: &Rc<Self>, project: &Project, paths: &[String]) {
-        let mut directories = BTreeSet::from([PathBuf::new()]);
-        for path in paths {
-            directories.extend(Path::new(path).ancestors().skip(1).map(Path::to_path_buf));
-        }
-        let mut monitors = Vec::new();
+    fn watch_project_files(self: &Rc<Self>, project: &Project, directories: &BTreeSet<PathBuf>) {
+        let mut monitors = self.navigation.monitors.borrow_mut();
+        monitors.retain(|path, monitor| directories.contains(path) && !monitor.is_cancelled());
         for path in directories {
+            if monitors.contains_key(path) {
+                continue;
+            }
             let file = gio::File::for_path(project.directory.join(path));
             if let Ok(monitor) =
                 file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
             {
                 let weak = Rc::downgrade(self);
-                let scope = project.scope.clone();
+                let project = project.clone();
                 monitor.connect_changed(move |_, file, other, event| {
-                    if let Some(editor) = weak.upgrade()
-                        && (other
-                            .into_iter()
-                            .chain([file])
-                            .any(|file| file.basename().as_deref().is_some_and(indexable_path))
-                            || matches!(
-                                event,
-                                gio::FileMonitorEvent::Created | gio::FileMonitorEvent::MovedIn
-                            ) && file.query_file_type(
-                                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-                                gio::Cancellable::NONE,
-                            ) == gio::FileType::Directory)
-                        && matches!(
-                            event,
-                            gio::FileMonitorEvent::ChangesDoneHint
-                                | gio::FileMonitorEvent::Created
-                                | gio::FileMonitorEvent::Deleted
-                                | gio::FileMonitorEvent::MovedIn
-                                | gio::FileMonitorEvent::MovedOut
-                                | gio::FileMonitorEvent::Renamed
-                        )
-                    {
-                        editor.schedule_index_scan(&scope);
+                    if let Some(editor) = weak.upgrade() {
+                        editor.project_input_changed(&project, file, other, event);
                     }
                 });
-                monitors.push(monitor);
+                monitors.insert(path.clone(), monitor);
             }
         }
-        self.navigation.monitors.replace(monitors);
+    }
+
+    fn project_input_changed(
+        self: &Rc<Self>,
+        project: &Project,
+        file: &gio::File,
+        other: Option<&gio::File>,
+        event: gio::FileMonitorEvent,
+    ) {
+        use gio::FileMonitorEvent::{
+            ChangesDoneHint, Created, Deleted, MovedIn, MovedOut, Renamed,
+        };
+
+        if !matches!(
+            event,
+            ChangesDoneHint | Created | Deleted | MovedIn | MovedOut | Renamed
+        ) {
+            return;
+        }
+        let paths: Vec<_> = [Some(file), other]
+            .into_iter()
+            .flatten()
+            .filter_map(gio::File::path)
+            .filter_map(|path| {
+                path.strip_prefix(&project.directory)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
+            .filter(|path| !path.as_os_str().is_empty() && project.includes(path))
+            .collect();
+        let changed_input = {
+            let workspace = self.workspace.borrow();
+            if workspace
+                .project
+                .as_ref()
+                .is_none_or(|current| current.scope != project.scope)
+            {
+                return;
+            }
+            // Open buffers have their own monitors and reconcile disk changes separately.
+            paths.iter().any(|path| {
+                path.to_str()
+                    .is_some_and(|path| !workspace.documents.contains_key(path))
+            })
+        };
+        let directory_changed = event != ChangesDoneHint
+            && paths.iter().any(|path| {
+                self.navigation.monitors.borrow().contains_key(path)
+                    || std::fs::symlink_metadata(project.directory.join(path))
+                        .is_ok_and(|info| info.is_dir())
+            });
+        if directory_changed {
+            // A replacement may have the same path but a different inotify watch.
+            self.navigation
+                .monitors
+                .borrow_mut()
+                .retain(|watched, _| !paths.iter().any(|path| watched.starts_with(path)));
+        }
+        if directory_changed || paths.iter().any(|path| indexable_path(path)) {
+            self.schedule_index_scan(&project.scope);
+        }
+        if changed_input {
+            self.source_preview_changed(Duration::from_millis(250));
+        }
     }
 
     fn schedule_index_scan(self: &Rc<Self>, scope: &str) {
@@ -334,15 +425,9 @@ impl Editor {
     pub(super) fn quick_open(self: &Rc<Self>) {
         self.flush_index();
         let mut choices = Vec::new();
-        for recent in self.navigation.history.borrow().entries() {
-            let name = recent
-                .root
-                .parent()
-                .and_then(Path::file_name)
-                .unwrap_or_default()
-                .to_string_lossy();
+        for recent in self.navigation.history.borrow().available() {
             choices.push(Choice {
-                name: name.into_owned(),
+                name: recent.name(),
                 detail: recent.root.display().to_string(),
                 destination: Destination::Project(recent.root.clone()),
             });
@@ -376,6 +461,7 @@ impl Editor {
             ("Export PDF", "export", true),
             ("Open Verified PDF in Viewer", "open-verified-pdf", true),
             ("Document Spelling", "document-spelling", true),
+            ("Build PDF", "preview", true),
         ] {
             if !project_only || self.workspace.borrow().project.is_some() {
                 choices.push(Choice {
@@ -398,22 +484,31 @@ impl Editor {
                         None,
                     );
                 }
-                Destination::Project(path) => {
-                    if editor.exporting.get()
-                        || editor
-                            .workspace
-                            .borrow()
-                            .project
-                            .as_ref()
-                            .is_some_and(|project| project.directory.join(&project.root) == *path)
-                    {
-                        return;
-                    }
-                    let path = path.clone();
-                    editor.confirm_unsaved(move |editor| editor.open_project(&path));
-                }
+                Destination::Project(path) => editor.open_recent_project(path.clone()),
             }
         });
+    }
+
+    pub(super) fn open_recent_project(self: &Rc<Self>, path: PathBuf) {
+        if self.exporting.get()
+            || self
+                .workspace
+                .borrow()
+                .project
+                .as_ref()
+                .is_some_and(|project| project.directory.join(&project.root) == path)
+        {
+            return;
+        }
+        if !path.is_file() {
+            self.navigation.refresh_recent_menu();
+            self.report(
+                format!("This recent project is unavailable. {}", path.display()),
+                None,
+            );
+            return;
+        }
+        self.confirm_unsaved(move |editor| editor.open_project(&path));
     }
 
     pub(super) fn show_completion(&self) {
@@ -460,11 +555,4 @@ impl Editor {
             self.queue_preview_with_prewarm(true, Duration::ZERO, true);
         }
     }
-}
-
-fn indexable_path(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("tex" | "sty" | "cls" | "bib")
-    )
 }

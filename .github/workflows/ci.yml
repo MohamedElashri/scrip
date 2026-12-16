@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev shellcheck desktop-file-utils
+      - run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev-bin libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev shellcheck desktop-file-utils
       - run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
       - run: rustup default 1.92.0
       - run: cargo fmt --all -- --check
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev xvfb xauth zstd desktop-file-utils enchant-2 hunspell-en-us
+      - run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev-bin libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev xvfb xauth zstd desktop-file-utils enchant-2 hunspell-en-us
       - run: rustup toolchain install 1.92.0 --profile minimal
       - run: rustup default 1.92.0
       - name: Locate the locked engine checkout
@@ -51,7 +51,7 @@ jobs:
           export HLATEX_TEST_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-runtime/runtime.tar"
           export HLATEX_TEST_RUNSC="$RUNNER_TEMP/hlatex-runtime/gvisor/runsc"
           export HLATEX_TEST_FAST_PREVIEW=1
-          xvfb-run -a cargo test --release --locked --features texyon-preview -- --ignored --test-threads=1
+          GDK_BACKEND=x11 xvfb-run -a cargo test --release --locked --features texyon-preview -- --ignored --test-threads=1
       - name: Test clean installation and upgrade of the paired binaries
         run: |
           cargo build --release --locked --features texyon-preview

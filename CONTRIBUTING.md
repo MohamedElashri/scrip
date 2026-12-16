@@ -10,7 +10,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 ```
 
-To test live editing, set `HLATEX_TEST_RUNTIME_ARCHIVE` to the installed academic runtime and `HLATEX_TEST_RUNSC` to the pinned gVisor executable, then run `xvfb-run -a cargo test --release --locked -- --ignored`. The test requires a Linux user session that supports the hlatex sandbox.
+To test live editing, set `HLATEX_TEST_RUNTIME_ARCHIVE` to the installed academic runtime and `HLATEX_TEST_RUNSC` to the pinned gVisor executable, then run `GDK_BACKEND=x11 xvfb-run -a cargo test --release --locked -- --ignored`. The test requires a Linux user session that supports the hlatex sandbox.
 
 ## Measure desktop preview latency
 

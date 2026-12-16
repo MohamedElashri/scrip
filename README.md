@@ -20,6 +20,8 @@ scrip paper/main.tex
 
 The rootless installer downloads the [latest release][releases], hlatex, and its pinned XeLaTeX runtime.
 
+Use **About Scrip → Check for Updates** to look for a new release. Copies installed with the rootless installer can use **Install and Restart** to update in place.
+
 <details>
 <summary>Linux requirements</summary>
 
@@ -39,7 +41,7 @@ Scrip runs on x86-64 Linux and uses GTK 4, libadwaita, GtkSourceView 5, and SQLi
 | Rename or move the active source | F2 |
 | Complete a citation or reference key | Ctrl+Space |
 | Go to a citation or reference definition | F12 |
-| Preview at the cursor | Ctrl+Enter |
+| Build or cancel the PDF | Ctrl+Enter |
 | Show build problems | Ctrl+Shift+M |
 | Find text across the verified PDF | Ctrl+Shift+F |
 | Export a verified PDF | Ctrl+Shift+E |
@@ -47,19 +49,25 @@ Scrip runs on x86-64 Linux and uses GTK 4, libadwaita, GtkSourceView 5, and SQLi
 
 Use **Open Project Folder** and choose the main source on the first visit. **Project Settings** remembers the main file and build profile. Right-click a source or folder in **Files** to create, rename, or move sources.
 
+Use the arrow next to **Open project** to open a recent project. Scrip reopens the last available project when launched without a file or folder. Change this in **Preferences → General → Startup**.
+
 Project search includes unsaved buffers and shows a replacement preview before applying edits. **Outline** jumps to document headings, and **Problems** links build messages to source when a location is available. Use **Build Diagnostics** to copy technical details for an issue report.
 
 Verified PDFs scroll continuously. Enter a page number to jump directly to it, or use Home, End, and the arrow keys while the preview has focus. The zoom menu offers **Fit Width**, **Fit Page**, **Actual Size**, and single-page mode. Ctrl+scroll zooms the preview.
 
 Search the verified PDF to highlight matches, then use F3 and Shift+F3 in the preview to cycle through them. Ctrl+click a verified page to jump to source. Open the PDF in your system viewer from the app menu. **Export PDF** remembers the last destination for each project.
 
-The Linux release warms the active chapter for faster draft previews when eligible. XeLaTeX verifies the complete document and produces the exported PDF.
+Click **Build** to compile the current source, including unsaved edits, with Live on or off. The last verified PDF stays available while a manual build runs. Click **Cancel** to stop it. Live mode shows eligible chapter drafts while XeLaTeX verifies the complete document.
 
-Set the project or document spelling language with an installed `enchant-2` dictionary. **Preferences** controls the theme, editor font, and live preview. After an interrupted session, reopen the project to recover unsaved edits.
+When hlatex supplies a first-pass **Draft PDF**, you can scroll it while XeLaTeX checks references and layout. PDF search, source links, and export use the verified document.
+
+Scrip keeps a private engine cache so it can reopen an unchanged PDF at the last viewed page. Run Scrip with `--temporary-engine` to keep engine working files for the current session only.
+
+Set the project or document spelling language with an installed `enchant-2` dictionary. Search **Preferences** to find settings across **Appearance**, **Fonts**, **Editor**, **Preview**, and **General**. After an interrupted session, reopen the project to recover unsaved edits.
 
 ## Build from source
 
-Install Rust 1.92 or newer. On Debian or Ubuntu, install `build-essential pkg-config libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev`.
+Install Rust 1.92 or newer. On Debian or Ubuntu, install `build-essential pkg-config libglib2.0-dev-bin libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev`.
 
 ```sh
 git clone https://github.com/MohamedElashri/scrip.git

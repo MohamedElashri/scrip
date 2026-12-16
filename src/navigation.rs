@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use hlatex::model::Location;
+use hlatex::model::{Location, Sha256Digest};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,35 @@ pub struct Recent {
     pub file: String,
     pub line: u32,
     pub column: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<RecentPdf>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RecentPdf {
+    pub snapshot: Sha256Digest,
+    pub page: usize,
+    pub secondary: bool,
+}
+
+impl Recent {
+    pub fn name(&self) -> String {
+        self.root
+            .parent()
+            .and_then(Path::file_name)
+            .or_else(|| self.root.file_name())
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn location(&self) -> Location {
+        Location {
+            path: self.file.clone(),
+            line: Some(self.line),
+            column: Some(self.column),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -47,13 +76,12 @@ impl History {
         self.0.iter()
     }
 
-    pub fn position(&self, root: &Path) -> Option<Location> {
-        let entry = self.0.iter().find(|entry| entry.root == root)?;
-        Some(Location {
-            path: entry.file.clone(),
-            line: Some(entry.line),
-            column: Some(entry.column),
-        })
+    pub fn available(&self) -> impl Iterator<Item = &Recent> {
+        self.entries().filter(|recent| recent.root.is_file())
+    }
+
+    pub fn recent(&self, root: &Path) -> Option<&Recent> {
+        self.0.iter().find(|entry| entry.root == root)
     }
 
     pub fn record(&mut self, entry: Recent) -> io::Result<()> {

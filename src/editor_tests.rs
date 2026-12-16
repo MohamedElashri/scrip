@@ -58,9 +58,22 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         "@article{field2025, title={Field measurements}, author={Ada Test}, year={2025}}",
     )
     .unwrap();
+    let tail = project.path().join("chapters/tail.tex");
+    let legend = project.path().join("assets/nested/legend.data");
+    fs::create_dir_all(legend.parent().unwrap()).unwrap();
+    fs::write(&legend, "Original imported legend.\n").unwrap();
+    fs::write(
+        &tail,
+        "Last page of the manuscript.\n\\input{assets/nested/legend.data}\n",
+    )
+    .unwrap();
     fs::write(
         &path,
-        "\\documentclass{article}\n\\usepackage[margin=1in]{geometry}\n\\pagestyle{empty}\n\\begin{document}\n\\PackageWarning{fixture}{Review this source}\n\\input{chapters/part}\n\\newpage\n\\input{chapters/results}\n\\end{document}\n",
+        [
+            "\\documentclass{article}\n\\usepackage[margin=1in]{geometry}\n\\pagestyle{empty}\n\\begin{document}\n\\PackageWarning{fixture}{Review this source}\n\\input{chapters/part}\n\\newpage\n\\input{chapters/results}\n".to_owned(),
+            (3..12).map(|page| format!("\\newpage Manuscript page {page}.\n")).collect(),
+            "\\newpage\\input{chapters/tail}\n\\end{document}\n".to_owned(),
+        ].concat(),
     ).unwrap();
 
     adw::init().unwrap();
@@ -69,6 +82,8 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     application.register(None::<&gio::Cancellable>).unwrap();
+    crate::register_icon();
+    assert!(gtk::IconTheme::for_display(&gdk::Display::default().unwrap()).has_icon(crate::APP_ID));
     let worker = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -90,6 +105,15 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     );
     editor.present();
     editor.open_project(&path);
+    let target = editor
+        .navigation
+        .recent_menu
+        .item_attribute_value(0, "target", Some(glib::VariantTy::STRING))
+        .unwrap();
+    assert_eq!(
+        gio::File::for_uri(target.str().unwrap()).path().unwrap(),
+        path.canonicalize().unwrap()
+    );
     let verified = || editor.status.text().starts_with("Preview verified");
     assert!(
         wait_for(|| (verified()
@@ -204,6 +228,13 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     );
     assert!(!editor.diagnostic.is_visible());
     assert_eq!(fs::read_to_string(&chapter).unwrap(), original);
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.continuous-pdf", None).unwrap();
+    let updated = preview(&editor);
+    assert!(wait_for(|| editor
+        .strip
+        .current_texture(1)
+        .is_some_and(|texture| texture.save_to_png_bytes() == updated)));
+    check_continuous_pdf(&editor);
     worker.block_on(async {
         let socket = editor.connection.ready().await.unwrap();
         let stale = hlatex::service::client::search_pdf(
@@ -270,6 +301,77 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         reloaded.text(&reloaded.start_iter(), &reloaded.end_iter(), true),
         "Edited by another program.\n",
     );
+    assert!(wait_for(verified));
+    let before = editor.pager.get().unwrap();
+    fs::write(&legend, "Revised imported legend.\n").unwrap();
+    assert!(
+        wait_for(|| verified()
+            && editor
+                .pager
+                .get()
+                .is_some_and(|pager| pager.snapshot != before.snapshot)),
+        "external input was not reflected in the preview: {}",
+        editor.status.text()
+    );
+    let after = editor.pager.get().unwrap();
+    let hits = worker.block_on(async {
+        let socket = editor.connection.ready().await.unwrap();
+        hlatex::service::client::search_pdf(
+            socket,
+            &scope,
+            after.revision,
+            after.snapshot,
+            "revised imported legend",
+        )
+        .await
+        .unwrap()
+    });
+    assert_eq!(hits.matches.first().unwrap().page, 12);
+
+    let before = editor.pager.get().unwrap();
+    fs::write(&tail, "An external save to an unopened chapter.\n").unwrap();
+    assert!(
+        wait_for(|| verified()
+            && editor
+                .pager
+                .get()
+                .is_some_and(|pager| pager.snapshot != before.snapshot)),
+        "{}",
+        editor.status.text()
+    );
+    editor.activate_document("chapters/tail.tex", false);
+    let before = editor.pager.get().unwrap();
+    let outside = "A second external save changed the open chapter.\n";
+    fs::write(&tail, outside).unwrap();
+    assert!(
+        wait_for(|| verified()
+            && editor
+                .pager
+                .get()
+                .is_some_and(|pager| pager.snapshot != before.snapshot)
+            && {
+                let source = editor.source.buffer();
+                !source.is_modified()
+                    && source.text(&source.start_iter(), &source.end_iter(), true) == outside
+            }),
+        "{}",
+        editor.status.text()
+    );
+    let after = editor.pager.get().unwrap();
+    let hits = worker.block_on(async {
+        let socket = editor.connection.ready().await.unwrap();
+        hlatex::service::client::search_pdf(
+            socket,
+            &scope,
+            after.revision,
+            after.snapshot,
+            "changed the open chapter",
+        )
+        .await
+        .unwrap()
+    });
+    assert_eq!(hits.matches.first().unwrap().page, 12);
+    check_manual_build(&editor, &worker);
     check_navigation(&editor, &path);
     check_project_search_and_file_actions(&editor);
     #[cfg(feature = "texyon-preview")]
@@ -277,6 +379,67 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         check_accelerated_chapter(&editor);
     }
     editor.window.destroy();
+}
+
+fn check_manual_build(editor: &std::rc::Rc<Editor>, worker: &tokio::runtime::Runtime) {
+    let press_build =
+        || gtk::prelude::WidgetExt::activate_action(&editor.window, "win.preview", None).unwrap();
+    editor.live.set_active(false);
+    let before = editor.pager.get().unwrap();
+    let source = editor.source.buffer();
+    source.set_text("A manually compiled revision.\n");
+    assert!(editor.status.text().starts_with("PDF out of date"));
+    assert!(editor.pager.get() == Some(before));
+    assert!(editor.strip_visible());
+    press_build();
+    assert_eq!(editor.refresh.label().as_deref(), Some("Cancel"));
+    assert!(editor.pager.get() == Some(before));
+    assert!(editor.strip_visible());
+    source.set_text("A subsequent manual revision.\n");
+    assert!(wait_for(
+        || editor.status.text() == "Build complete · Newer edits are pending"
+    ));
+    let first = editor.pager.get().unwrap();
+    assert!(first.snapshot != before.snapshot);
+    assert!(editor.preview_outdated.get());
+
+    press_build();
+    press_build();
+    assert!(editor.status.text().starts_with("Build canceled"));
+    assert_eq!(editor.refresh.label().as_deref(), Some("Build"));
+    source.set_text("\\undefinedScripTestCommand\n");
+    press_build();
+    assert!(wait_for(|| editor.diagnostic.is_visible()));
+    assert_eq!(editor.refresh.label().as_deref(), Some("Build"));
+    assert_eq!(editor.preview_quality.text(), "Previous");
+
+    source.set_text("A subsequent manual revision.\n");
+    press_build();
+    assert!(wait_for(|| editor
+        .status
+        .text()
+        .starts_with("Preview verified")));
+    assert!(!editor.live.is_active());
+    assert!(!editor.preview_outdated.get());
+    let latest = editor.pager.get().unwrap();
+    assert!(latest.snapshot != first.snapshot);
+    assert!(wait_for(|| editor.strip.current_texture(12).is_some()));
+    let project = editor.workspace.borrow().project.clone().unwrap();
+    let found = worker.block_on(async {
+        let socket = editor.connection.ready().await.unwrap();
+        hlatex::service::client::search_pdf(
+            socket,
+            &latest.scope.project(&project),
+            latest.revision,
+            latest.snapshot,
+            "subsequent manual revision",
+        )
+        .await
+        .unwrap()
+    });
+    assert_eq!(found.matches.first().unwrap().page, 12);
+    assert!(editor.save_all());
+    editor.live.set_active(true);
 }
 
 #[cfg(feature = "texyon-preview")]
@@ -305,11 +468,13 @@ fn check_accelerated_chapter(editor: &std::rc::Rc<Editor>) {
     editor.change_settings(|settings| settings.continuous_pdf = true);
     editor.open_project(&root);
     editor.live.set_active(true);
-    assert!(wait_for(
-        || editor.pager.get().is_some() || editor.diagnostic.is_visible()
-    ));
+    assert!(wait_for(|| editor
+        .pager
+        .get()
+        .is_some_and(|pager| !pager.draft)
+        || editor.diagnostic.is_visible()));
     assert!(
-        editor.pager.get().is_some(),
+        editor.pager.get().is_some_and(|pager| !pager.draft),
         "{:?}",
         editor.diagnostic.label()
     );
@@ -327,7 +492,10 @@ fn check_accelerated_chapter(editor: &std::rc::Rc<Editor>) {
     ));
     assert_eq!(editor.preview_quality.text(), "Draft");
     assert!(!editor.strip_visible());
-    assert!(wait_for(|| editor.pager.get().is_some()));
+    assert!(wait_for(|| editor
+        .pager
+        .get()
+        .is_some_and(|pager| !pager.draft)));
     assert!(editor.strip_visible());
     assert_eq!(fs::read_to_string(&last).unwrap(), original);
 }
@@ -359,22 +527,31 @@ fn search_widgets(dialog: &gtk::Dialog) -> (gtk::SearchEntry, gtk::ListBox) {
 
 fn check_continuous_pdf(editor: &std::rc::Rc<Editor>) {
     let vertical = editor.strip.scroll.vadjustment();
-    assert!(wait_for(|| vertical.upper() > vertical.page_size()));
+    assert!(wait_for(|| editor.strip.scroll_is_ready()));
+    let last = editor.pager.get().unwrap().count;
+    assert_eq!(last, 12);
     vertical.set_value(vertical.upper() - vertical.page_size());
-    assert!(wait_for(|| editor
-        .pager
-        .get()
-        .is_some_and(|pager| pager.page == 2)
-        && editor.strip.current_texture(2).is_some()));
-    assert_eq!(editor.page_input.text(), "2");
+    assert!(
+        wait_for(
+            || editor.pager.get().is_some_and(|pager| pager.page == last)
+                && editor.strip.current_texture(last).is_some()
+        ),
+        "page {}, position {:.0}/{:.0}, viewport {:.0}: {}",
+        editor.page_input.text(),
+        vertical.value(),
+        vertical.upper(),
+        vertical.page_size(),
+        editor.status.text()
+    );
+    assert_eq!(editor.page_input.text(), last.to_string());
     gtk::prelude::WidgetExt::activate_action(&editor.window, "win.pdf-actual-size", None).unwrap();
     assert!(wait_for(|| editor.zoom_button.label().as_deref()
         == Some("100%")
-        && editor.pager.get().is_some_and(|pager| pager.page == 2)));
+        && editor.pager.get().is_some_and(|pager| pager.page == last)));
     gtk::prelude::WidgetExt::activate_action(&editor.window, "win.pdf-fit-page", None).unwrap();
     assert!(wait_for(|| editor.zoom_button.label().as_deref()
         != Some("100%")
-        && editor.pager.get().is_some_and(|pager| pager.page == 2)));
+        && editor.pager.get().is_some_and(|pager| pager.page == last)));
     editor.browse(1);
     assert!(wait_for(|| editor
         .pager

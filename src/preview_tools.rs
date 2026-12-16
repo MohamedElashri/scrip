@@ -138,7 +138,7 @@ impl Editor {
         let (Some(pager), Some(marks)) = (self.pager.get(), marks.as_ref()) else {
             return;
         };
-        if marks.pager.revision != pager.revision || marks.pager.snapshot != pager.snapshot {
+        if !marks.pager.same_document(pager) {
             return;
         }
         let picture = if self.strip_visible() {
@@ -233,18 +233,24 @@ impl Editor {
         let generation = self.generation.get();
         let task = self.runtime.spawn(async move {
             let socket = engine.ready().await.ok()?;
-            client::verified_details(socket, &project.scope, pager.revision, pager.snapshot)
-                .await
-                .ok()
+            client::verified_details(
+                socket,
+                &pager.scope.project(&project),
+                pager.revision,
+                pager.snapshot,
+            )
+            .await
+            .ok()
         });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(Some(report)) = task.await else { return };
             if let Some(editor) = weak.upgrade().filter(|editor| {
                 editor.generation.get() == generation
-                    && editor.pager.get().is_some_and(|active| {
-                        active.revision == pager.revision && active.snapshot == pager.snapshot
-                    })
+                    && editor
+                        .pager
+                        .get()
+                        .is_some_and(|active| active.same_document(pager))
             }) {
                 editor.navigation.problems.warnings(report.warnings);
             }
@@ -252,9 +258,10 @@ impl Editor {
     }
 
     pub(super) fn open_verified_in_viewer(self: &Rc<Self>) {
-        let (Some(pager), Some(project)) =
-            (self.pager.get(), self.workspace.borrow().project.clone())
-        else {
+        let (Some(pager), Some(project)) = (
+            self.pager.get().filter(|pager| !pager.draft),
+            self.workspace.borrow().project.clone(),
+        ) else {
             self.status
                 .set_text("Verify the current document before opening its PDF");
             return;
@@ -264,11 +271,11 @@ impl Editor {
         let cache = glib::user_cache_dir().join("scrip/viewer");
         let task = self.runtime.spawn(async move {
             let socket = connection.ready().await?;
-            let report =
-                client::verified_details(socket, &project.scope, pager.revision, pager.snapshot)
-                    .await
-                    .map_err(|error| error.message)?;
-            let pdf = client::download_verified_pdf(socket, &project.scope, report.pdf)
+            let scope = pager.scope.project(&project);
+            let report = client::verified_details(socket, &scope, pager.revision, pager.snapshot)
+                .await
+                .map_err(|error| error.message)?;
+            let pdf = client::download_verified_pdf(socket, &scope, report.pdf)
                 .await
                 .map_err(|error| error.message)?;
             tokio::task::spawn_blocking(move || write_viewer_pdf(cache, &project.scope, &pdf))

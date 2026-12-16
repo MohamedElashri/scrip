@@ -1,11 +1,11 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
-use hlatex::service::{PreviewPosition, client};
+use hlatex::service::PreviewPosition;
 use tokio::task::JoinHandle;
 
 use super::{Editor, EngineMessage, Pager};
@@ -14,6 +14,7 @@ const GAP: i32 = 16;
 const MARGIN: i32 = 20;
 const NEIGHBORS: usize = 2;
 const MAX_SHEET_EDGE: f64 = 16_384.0;
+const RETAINED_TEXTURE_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Zoom {
@@ -96,8 +97,13 @@ impl Layout {
     }
 
     fn nearby(&self, top: f64, height: f64) -> RangeInclusive<usize> {
-        self.page_at(top).saturating_sub(NEIGHBORS).max(1)
-            ..=(self.page_at(top + height) + NEIGHBORS).min(self.count())
+        let visible = self.visible(top, height);
+        visible.start().saturating_sub(NEIGHBORS).max(1)
+            ..=(visible.end() + NEIGHBORS).min(self.count())
+    }
+
+    fn visible(&self, top: f64, height: f64) -> RangeInclusive<usize> {
+        self.page_at(top)..=self.page_at(top + height)
     }
 
     fn anchor(&self, top: f64) -> Anchor {
@@ -115,6 +121,26 @@ impl Layout {
 
     fn left(&self, sheet: Sheet) -> f64 {
         f64::from(self.width - sheet.width) / 2.0
+    }
+}
+
+fn trim_textures(
+    textures: &mut BTreeMap<usize, gdk::Texture>,
+    nearby: &RangeInclusive<usize>,
+    current: usize,
+) {
+    let size = |texture: &gdk::Texture| 4 * texture.width() as u64 * texture.height() as u64;
+    let mut bytes = textures.values().map(size).sum::<u64>();
+    while bytes > RETAINED_TEXTURE_BYTES
+        && let Some(number) = textures
+            .keys()
+            .copied()
+            .filter(|number| !nearby.contains(number))
+            .max_by_key(|number| number.abs_diff(current))
+    {
+        if let Some(texture) = textures.remove(&number) {
+            bytes -= size(&texture);
+        }
     }
 }
 
@@ -164,8 +190,8 @@ impl Tile {
                     editor.locate_in_strip(page, x, y);
                 } else {
                     editor.strip.scroll.grab_focus();
-                    if editor.strip.failed.borrow().contains(&page) {
-                        editor.browse(page);
+                    if editor.strip.failed.borrow_mut().remove(&page).is_some() {
+                        editor.schedule_strip();
                     }
                 }
             }
@@ -189,11 +215,11 @@ pub(super) struct Strip {
     viewport: Cell<(i32, i32)>,
     tiles: RefCell<BTreeMap<usize, Tile>>,
     textures: RefCell<BTreeMap<usize, gdk::Texture>>,
-    failed: RefCell<BTreeSet<usize>>,
+    failed: RefCell<BTreeMap<usize, String>>,
     pending_scroll: Cell<Option<Anchor>>,
     positioned_at: Cell<Option<f64>>,
     update: RefCell<Option<glib::SourceId>>,
-    worker: RefCell<Option<JoinHandle<()>>>,
+    worker: RefCell<Option<(usize, JoinHandle<()>)>>,
     serial: Cell<u64>,
 }
 
@@ -238,15 +264,19 @@ impl Strip {
     }
 
     pub fn cancel(&self) {
-        self.serial.set(self.serial.get() + 1);
-        if let Some(task) = self.worker.take() {
-            task.abort();
-        }
+        self.cancel_render();
         if let Some(id) = self.update.take() {
             id.remove();
         }
         self.pending_scroll.take();
         self.positioned_at.take();
+    }
+
+    pub fn cancel_render(&self) {
+        self.serial.set(self.serial.get() + 1);
+        if let Some((_, task)) = self.worker.take() {
+            task.abort();
+        }
     }
 
     pub fn current_texture(&self, page: usize) -> Option<gdk::Texture> {
@@ -259,6 +289,18 @@ impl Strip {
 
     pub fn scale(&self) -> Option<f64> {
         self.layout.borrow().as_ref().map(|layout| layout.scale)
+    }
+
+    #[cfg(test)]
+    pub fn scroll_is_ready(&self) -> bool {
+        let adjustment = self.scroll.vadjustment();
+        self.pending_scroll.get().is_none()
+            && adjustment.page_size() > 0.0
+            && self
+                .layout
+                .borrow()
+                .as_ref()
+                .is_some_and(|layout| adjustment.upper() + 0.5 >= f64::from(layout.height))
     }
 
     pub fn clear_marks(&self) {
@@ -302,18 +344,35 @@ impl Editor {
         self.paper.visible_child_name().as_deref() == Some("document")
     }
 
-    pub(super) fn show_strip(self: &Rc<Self>, pager: Pager, texture: gdk::Texture) {
+    pub(super) fn show_strip(
+        self: &Rc<Self>,
+        pager: Pager,
+        raster_page: Option<usize>,
+        texture: gdk::Texture,
+    ) {
+        let prior = self
+            .strip
+            .layout
+            .borrow()
+            .as_ref()
+            .map(|layout| layout.anchor(self.strip.scroll.vadjustment().value()));
         self.strip.reset();
         self.strip
             .sizes
             .replace(vec![(texture.width(), texture.height()); pager.count]);
-        self.strip.textures.borrow_mut().insert(pager.page, texture);
+        if let Some(page) = raster_page {
+            self.strip.textures.borrow_mut().insert(page, texture);
+        }
         self.paper.set_visible_child_name("document");
-        self.strip.pending_scroll.set(Some(Anchor {
-            page: pager.page,
-            y: 0.0,
-            screen: f64::from(MARGIN),
-        }));
+        self.strip.pending_scroll.set(Some(
+            prior
+                .filter(|anchor| anchor.page == pager.page)
+                .unwrap_or(Anchor {
+                    page: pager.page,
+                    y: 0.0,
+                    screen: f64::from(MARGIN),
+                }),
+        ));
         self.reflow_strip();
         self.schedule_strip();
     }
@@ -405,10 +464,7 @@ impl Editor {
         let pending = strip.pending_scroll.get();
         if let Some(anchor) = pending {
             let target = layout.offset(anchor).max(0.0);
-            let max_scroll = (adj.upper() - adj.page_size()).max(0.0);
-            if adj.page_size() <= 0.0
-                || (target > max_scroll + 0.5 && adj.upper() + 0.5 < f64::from(layout.height))
-            {
+            if adj.page_size() <= 0.0 || adj.upper() + 0.5 < f64::from(layout.height) {
                 return;
             }
             strip.pending_scroll.take();
@@ -432,8 +488,21 @@ impl Editor {
         if pager.page != page {
             self.pager.set(Some(Pager { page, ..pager }));
             self.update_pager();
+            if !pager.draft {
+                self.schedule_position();
+            }
         }
         let nearby = layout.nearby(top, height);
+        let visible = layout.visible(top, height);
+        let mut textures = strip.textures.borrow_mut();
+        let mut failed = strip.failed.borrow_mut();
+        let missing = |number| !textures.contains_key(&number) && !failed.contains_key(&number);
+        let missing_visible = visible.clone().any(missing);
+        if strip.worker.borrow().as_ref().is_some_and(|(page, _)| {
+            !nearby.contains(page) || (missing_visible && !visible.contains(page))
+        }) {
+            strip.cancel_render();
+        }
         let mut tiles = strip.tiles.borrow_mut();
         tiles.retain(|number, tile| {
             if nearby.contains(number) {
@@ -442,9 +511,8 @@ impl Editor {
             strip.canvas.remove(&tile.body);
             false
         });
-        let mut textures = strip.textures.borrow_mut();
-        textures.retain(|number, _| nearby.contains(number));
-        let failed = strip.failed.borrow();
+        trim_textures(&mut textures, &nearby, page);
+        failed.retain(|number, _| nearby.contains(number));
         let marks = self.marks.borrow();
         for number in nearby.clone() {
             let sheet = layout.sheets[number - 1];
@@ -464,16 +532,22 @@ impl Editor {
                 if tile.picture.paintable().as_ref() != Some(texture.upcast_ref()) {
                     tile.picture.set_paintable(Some(texture));
                 }
+                tile.body.set_tooltip_text(None);
                 tile.placeholder.set_visible(false);
-                if number == page {
-                    self.last_verified.replace(Some(texture.clone().upcast()));
+                if number == page && !pager.draft {
+                    self.last_verified
+                        .replace(Some((number, texture.clone().upcast())));
                 }
             } else {
-                tile.placeholder.set_text(&if failed.contains(&number) {
-                    format!("Page {number} · Click to retry")
+                if let Some(message) = failed.get(&number) {
+                    tile.placeholder
+                        .set_text(&format!("Could not render page {number} · Click to retry"));
+                    tile.body.set_tooltip_text(Some(message));
                 } else {
-                    format!("Page {number}")
-                });
+                    tile.placeholder
+                        .set_text(&format!("Loading page {number}…"));
+                    tile.body.set_tooltip_text(None);
+                }
                 tile.placeholder.set_visible(true);
             }
             let highlighted = textures.contains_key(&number)
@@ -483,10 +557,11 @@ impl Editor {
                 tile.marks.queue_draw();
             }
         }
-        if strip.worker.borrow().is_none()
+        if !self.source_lookup_pending.get()
+            && strip.worker.borrow().is_none()
             && let Some(next) = nearby
-                .filter(|n| !textures.contains_key(n) && !failed.contains(n))
-                .min_by_key(|n| n.abs_diff(page))
+                .filter(|n| !textures.contains_key(n) && !failed.contains_key(n))
+                .min_by_key(|n| (!visible.contains(n), n.abs_diff(page)))
         {
             self.request_strip_page(pager, next);
         }
@@ -500,25 +575,19 @@ impl Editor {
         let generation = self.generation.get();
         let serial = self.strip.serial();
         let events = self.events.clone();
-        self.strip
-            .worker
-            .replace(Some(self.runtime.spawn(async move {
-                let bytes = async {
-                    let socket = engine.ready().await?;
-                    client::verified_page(
-                        socket,
-                        &project.scope,
-                        pager.revision,
-                        pager.snapshot,
-                        page,
-                    )
-                    .await
-                    .map(glib::Bytes::from_owned)
-                    .map_err(|error| error.message)
-                }
+        let task = self.runtime.spawn(async move {
+            let bytes = engine
+                .page_raster(
+                    &pager.scope.project(&project),
+                    pager.revision,
+                    pager.snapshot,
+                    page,
+                    pager.draft,
+                )
                 .await;
-                let _ = events.send(EngineMessage::StripPage(generation, serial, page, bytes));
-            })));
+            let _ = events.send(EngineMessage::StripPage(generation, serial, page, bytes));
+        });
+        self.strip.worker.replace(Some((page, task)));
     }
 
     pub(super) fn strip_page(self: &Rc<Self>, page: usize, response: Result<glib::Bytes, String>) {
@@ -540,16 +609,18 @@ impl Editor {
                     self.reflow_strip();
                 }
             }
-            Err(_) => {
-                self.strip.failed.borrow_mut().insert(page);
+            Err(message) => {
+                self.strip.failed.borrow_mut().insert(page, message);
             }
         }
         self.schedule_strip();
     }
 
     fn locate_in_strip(&self, page: usize, x: f64, y: f64) {
-        let (Some(pager), Some(texture)) = (self.pager.get(), self.strip.current_texture(page))
-        else {
+        let (Some(pager), Some(texture)) = (
+            self.pager.get().filter(|pager| !pager.draft),
+            self.strip.current_texture(page),
+        ) else {
             return;
         };
         let Some(project) = self.workspace.borrow().project.clone() else {
@@ -567,7 +638,7 @@ impl Editor {
             x,
             y,
         };
-        self.lookup_source(&project.scope, pager, position, false);
+        self.lookup_source(&pager.scope.project(&project), pager, position, false);
     }
 }
 

@@ -1,4 +1,5 @@
-use std::cell::{Cell, RefCell};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ mod editor_tests;
 mod pdf_strip;
 #[path = "preview_tools.rs"]
 mod preview_tools;
+#[path = "update_dialog.rs"]
+mod update_dialog;
 #[path = "workspace_actions.rs"]
 mod workspace_actions;
 #[path = "workspace_navigation.rs"]
@@ -29,10 +32,11 @@ use preview_tools::Marks;
 use sourceview::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::{Connection, LocalDraft, Project};
+use crate::engine::{Connection, LocalDraft, Project, ProjectFiles};
 use crate::files::Files;
 use crate::find::Find;
 use crate::first_preview;
+use crate::navigation::RecentPdf;
 use crate::preferences;
 use crate::project_index::Index;
 use crate::recovery::{Draft, Drafts, Pending, Recovery};
@@ -67,8 +71,15 @@ struct Workspace {
 }
 
 enum EngineMessage {
-    IndexScanned(u64, Vec<String>, Index),
-    Page(u64, PreviewPage, bool, Option<DraftIdentity>),
+    IndexScanned(u64, ProjectFiles, Index),
+    Page(
+        u64,
+        PreviewScope,
+        Sha256Digest,
+        PreviewPage,
+        bool,
+        Option<DraftIdentity>,
+    ),
     LocalDraft(u64, LocalDraft, Option<DraftIdentity>),
     SavedPage(u64, Vec<u8>, oneshot::Sender<()>),
     RestoreDraft(u64, DraftIdentity, oneshot::Sender<bool>),
@@ -96,6 +107,34 @@ enum CheckpointStatus {
     Fast,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualBuild {
+    Current,
+    NewerEdits,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewScope {
+    Primary,
+    Secondary,
+}
+
+impl PreviewScope {
+    fn alternate(self) -> Self {
+        match self {
+            Self::Primary => Self::Secondary,
+            Self::Secondary => Self::Primary,
+        }
+    }
+
+    fn project(self, project: &Project) -> Cow<'_, str> {
+        match self {
+            Self::Primary => Cow::Borrowed(&project.scope),
+            Self::Secondary => Cow::Owned(format!("{}-build", project.scope)),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct DraftIdentity {
     snapshot: Sha256Digest,
@@ -111,10 +150,21 @@ struct RecentDraft {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Pager {
+    scope: PreviewScope,
     revision: i64,
     snapshot: Sha256Digest,
     page: usize,
     count: usize,
+    draft: bool,
+}
+
+impl Pager {
+    fn same_document(self, other: Self) -> bool {
+        self.scope == other.scope
+            && self.revision == other.revision
+            && self.snapshot == other.snapshot
+            && self.draft == other.draft
+    }
 }
 
 pub struct Editor {
@@ -145,11 +195,12 @@ pub struct Editor {
     pager: Cell<Option<Pager>>,
     browsing: Cell<bool>,
     source_lookup: Cell<u64>,
+    source_lookup_pending: Cell<bool>,
     batch_edit: Cell<bool>,
     spell_timer: RefCell<Option<glib::SourceId>>,
     spell_serial: Cell<u64>,
     picture: gtk::Picture,
-    last_verified: RefCell<Option<gdk::Paintable>>,
+    last_verified: RefCell<Option<(usize, gdk::Paintable)>>,
     mark_layer: gtk::DrawingArea,
     marks: RefCell<Option<Marks>>,
     paper: gtk::Stack,
@@ -169,6 +220,11 @@ pub struct Editor {
     last_build_error: RefCell<Option<Rc<BuildError>>>,
     workspace: RefCell<Workspace>,
     generation: Cell<u64>,
+    manual_build: Cell<Option<ManualBuild>>,
+    preview_scope: Cell<PreviewScope>,
+    verified_source: Cell<Option<Sha256Digest>>,
+    resume_pdf: Cell<Option<RecentPdf>>,
+    preview_outdated: Cell<bool>,
     checkpoint: Cell<CheckpointStatus>,
     trace_previews: bool,
     pending_paint: Cell<Option<Instant>>,
@@ -180,6 +236,9 @@ pub struct Editor {
     prewarm_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
     exporting: Cell<bool>,
     closing: Cell<bool>,
+    about: OnceCell<Rc<update_dialog::Dialog>>,
+    installing_update: Cell<bool>,
+    restart_launcher: RefCell<Option<PathBuf>>,
     connection: Connection,
     project_engine: RefCell<Option<(Connection, crate::engine::HostedEngine)>>,
     project_options: RefCell<crate::project_options::Options>,
@@ -223,7 +282,10 @@ impl Editor {
         let wordmark = gtk::Label::new(Some("Scrip"));
         wordmark.add_css_class("title");
         header.set_title_widget(Some(&wordmark));
-        let open = gtk::Button::with_label("Open project");
+        let open = adw::SplitButton::builder()
+            .label("Open project")
+            .dropdown_tooltip("Open Recent Project")
+            .build();
         let save = icon_button("document-save-symbolic", "Save all (Ctrl+S)");
         save.set_sensitive(false);
         let sidebar_toggle = gtk::ToggleButton::new();
@@ -250,6 +312,7 @@ impl Editor {
         sidebar.append(&project_title);
         let files = Files::new();
         let navigation = Navigation::new(&files.view);
+        open.set_menu_model(Some(&navigation.recent_menu));
         sidebar.append(&navigation.switcher);
         sidebar.append(&navigation.panel);
 
@@ -307,7 +370,8 @@ impl Editor {
         let live = gtk::ToggleButton::with_label("Live");
         live.set_active(settings.live_preview);
         live.set_tooltip_text(Some("Refresh preview as you edit"));
-        let refresh = icon_button("view-refresh-symbolic", "Preview at cursor (Ctrl+Enter)");
+        let refresh = gtk::Button::with_label("Build");
+        refresh.set_tooltip_text(Some("Build the PDF from the current source (Ctrl+Enter)"));
         let zoom_out = icon_button("zoom-out-symbolic", "Zoom out");
         let zoom_in = icon_button("zoom-in-symbolic", "Zoom in");
         let zoom_button = gtk::MenuButton::builder()
@@ -441,6 +505,7 @@ impl Editor {
             pager: Cell::new(None),
             browsing: Cell::new(false),
             source_lookup: Cell::new(0),
+            source_lookup_pending: Cell::new(false),
             batch_edit: Cell::new(false),
             spell_timer: RefCell::default(),
             spell_serial: Cell::new(0),
@@ -465,6 +530,11 @@ impl Editor {
             last_build_error: RefCell::default(),
             workspace: RefCell::default(),
             generation: Cell::new(0),
+            manual_build: Cell::new(None),
+            preview_scope: Cell::new(PreviewScope::Primary),
+            verified_source: Cell::new(None),
+            resume_pdf: Cell::new(None),
+            preview_outdated: Cell::new(false),
             debounce: RefCell::default(),
             recovery_timer: RefCell::default(),
             recovery: RefCell::default(),
@@ -476,6 +546,9 @@ impl Editor {
             prewarm_task: RefCell::default(),
             exporting: Cell::new(false),
             closing: Cell::new(false),
+            about: OnceCell::new(),
+            installing_update: Cell::new(false),
+            restart_launcher: RefCell::default(),
             connection,
             project_engine: RefCell::default(),
             project_options: RefCell::default(),
@@ -506,11 +579,22 @@ impl Editor {
     fn configure(
         self: &Rc<Self>,
         app: &adw::Application,
-        open: &gtk::Button,
+        open: &adw::SplitButton,
         menu: &gtk::MenuButton,
     ) {
         self.action(app, "open", &["<Primary>o"], Self::choose_project);
         self.action(app, "open-folder", &[], Self::choose_project_folder);
+        let recent = gio::SimpleAction::new("open-recent-project", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        recent.connect_activate(move |_, parameter| {
+            if let Some(editor) = weak.upgrade()
+                && let Some(uri) = parameter.and_then(glib::Variant::str)
+                && let Some(path) = gio::File::for_uri(uri).path()
+            {
+                editor.open_recent_project(path);
+            }
+        });
+        self.window.add_action(&recent);
         self.action(
             app,
             "new-project",
@@ -572,9 +656,7 @@ impl Editor {
             &["<Primary><Alt>f"],
             Self::find_in_project,
         );
-        self.action(app, "preview", &["<Primary>Return"], |editor| {
-            editor.queue_preview_with_prewarm(true, Duration::ZERO, true)
-        });
+        self.action(app, "preview", &["<Primary>Return"], Self::manual_preview);
         self.action(app, "export", &["<Primary><Shift>e"], Self::choose_export);
         self.action(
             app,
@@ -586,7 +668,10 @@ impl Editor {
             preferences::show_shortcuts(&editor.window);
         });
         self.action(app, "about", &[], |editor| {
-            preferences::show_about(&editor.window, editor.active_connection().profile.id());
+            editor
+                .about
+                .get_or_init(|| update_dialog::Dialog::new(editor))
+                .present();
         });
         self.action(app, "build-diagnostics", &[], |editor| {
             crate::diagnostics::present(
@@ -610,8 +695,8 @@ impl Editor {
         self.action(app, "reset-font", &["<Primary>0"], |editor| {
             editor.change_settings(|settings| settings.font_size = Settings::default().font_size);
         });
+        open.set_action_name(Some("win.open"));
         for (button, action) in [
-            (open, "open"),
             (&self.save, "save"),
             (&self.refresh, "preview"),
             (&self.export, "export"),
@@ -625,6 +710,7 @@ impl Editor {
         let menu_items = gio::Menu::new();
         menu_items.append(Some("New Project…"), Some("win.new-project"));
         menu_items.append(Some("Open Project Folder…"), Some("win.open-folder"));
+        menu_items.append_submenu(Some("Open Recent Project"), &self.navigation.recent_menu);
         menu_items.append(Some("Project Settings…"), Some("win.project-settings"));
         menu_items.append(Some("New Source File…"), Some("win.new-file"));
         menu_items.append(Some("Document Spelling…"), Some("win.document-spelling"));
@@ -798,6 +884,12 @@ impl Editor {
                 if editor.closing.get() {
                     return glib::Propagation::Proceed;
                 }
+                if editor.installing_update.get() {
+                    editor
+                        .status
+                        .set_text("Wait for the Scrip update to finish before closing");
+                    return glib::Propagation::Stop;
+                }
                 if editor.exporting.get() {
                     editor
                         .status
@@ -869,18 +961,19 @@ impl Editor {
         if previous.live_preview != settings.live_preview {
             // The toolbar also writes preferences. Update the stored value before emitting its signal.
             self.live.set_active(settings.live_preview);
-            if settings.live_preview {
-                if self.pager.get().is_none() {
-                    self.queue_preview(true, Duration::ZERO);
+            if self.manual_build.get().is_none() && self.workspace.borrow().project.is_some() {
+                if settings.live_preview {
+                    if self.preview_outdated.get() || self.pager.get().is_none() {
+                        self.queue_preview(true, Duration::ZERO);
+                    } else {
+                        self.status.set_text("Preview verified");
+                    }
                 } else {
-                    self.status.set_text("Preview verified");
-                }
-            } else {
-                if self.pager.get().is_none() {
-                    self.invalidate_preview();
-                }
-                if self.workspace.borrow().project.is_some() {
-                    self.status.set_text("Live preview paused");
+                    if self.pager.get().is_none() {
+                        self.invalidate_preview();
+                    }
+                    self.status
+                        .set_text("Live preview paused · Build when ready");
                 }
             }
         }
@@ -958,6 +1051,14 @@ impl Editor {
     }
 
     fn confirm_unsaved(self: &Rc<Self>, proceed: impl FnOnce(&Rc<Self>) + 'static) {
+        self.confirm_unsaved_from(&self.window, proceed);
+    }
+
+    fn confirm_unsaved_from(
+        self: &Rc<Self>,
+        parent: &impl IsA<gtk::Window>,
+        proceed: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
         if !self.is_dirty() {
             proceed(self);
             return;
@@ -965,7 +1066,7 @@ impl Editor {
         let dialog = gtk::MessageDialog::builder()
             .text("Save source changes?")
             .secondary_text("The project has unsaved files.")
-            .transient_for(&self.window)
+            .transient_for(parent)
             .modal(true)
             .build();
         dialog.add_button("Cancel", gtk::ResponseType::Cancel);
@@ -989,6 +1090,17 @@ impl Editor {
             }
         });
         dialog.present();
+    }
+
+    pub fn take_restart(&self) -> Option<(PathBuf, Option<PathBuf>)> {
+        let launcher = self.restart_launcher.take()?;
+        let project = self
+            .workspace
+            .borrow()
+            .project
+            .as_ref()
+            .map(|project| project.directory.join(&project.root));
+        Some((launcher, project))
     }
 
     pub fn open_project(self: &Rc<Self>, path: &Path) {
@@ -1034,12 +1146,24 @@ impl Editor {
             Err(error) => (None, Some(error)),
         };
         self.remember_position();
-        let position = self.navigation.position(&root_path);
+        let recent = self.navigation.recent(&root_path);
+        let position = recent.as_ref().map(|recent| recent.location());
+        let resume_pdf = recent.and_then(|recent| recent.pdf);
         self.project_title.set_text(&directory);
         self.project_title
             .set_tooltip_text(project.directory.to_str());
         self.connect_document(&project, &root, &mut document);
         self.invalidate_preview();
+        self.finish_manual_build();
+        self.preview_outdated.set(false);
+        self.preview_scope
+            .set(if resume_pdf.is_some_and(|pdf| pdf.secondary) {
+                PreviewScope::Secondary
+            } else {
+                PreviewScope::Primary
+            });
+        self.resume_pdf.set(resume_pdf);
+        self.verified_source.set(None);
         self.project_build_error.replace(build_error);
         let old_engine = self.project_engine.replace(engine);
         if let Some(old_engine) = old_engine {
@@ -1080,8 +1204,8 @@ impl Editor {
         self.preview_controls(false);
         self.diagnostic.set_visible(false);
         self.last_build_error.take();
-        self.files.populate(&files);
-        self.rows.replace(files.clone());
+        self.files.populate(&files.sources);
+        self.rows.replace(files.sources.clone());
         self.refresh.set_sensitive(true);
         self.export.set_sensitive(true);
         self.activate_document(&root, false);
@@ -1093,9 +1217,10 @@ impl Editor {
         if self.live.is_active() {
             self.queue_preview(false, Duration::ZERO);
         } else {
-            self.status.set_text("Live preview paused");
+            self.status
+                .set_text("Live preview paused · Build when ready");
             self.empty
-                .set_description(Some("Use Preview at cursor to render a page."));
+                .set_description(Some("Click Build or press Ctrl+Enter to create the PDF."));
         }
         self.offer_recovery();
         if let Some(error) = settings_error {
@@ -1177,9 +1302,7 @@ impl Editor {
         self.schedule_position();
         self.schedule_spelling();
         if conflict {
-            self.invalidate_preview();
-            self.status
-                .set_text("Source changed on disk · Ctrl+Shift+R to compare");
+            self.note_source_conflict();
         } else if refresh && changed_file && path.ends_with(".tex") && self.live.is_active() {
             self.queue_preview_with_prewarm(true, Duration::ZERO, true);
         }
@@ -1220,24 +1343,20 @@ impl Editor {
                     }
                     editor.schedule_spelling();
                     editor.schedule_recovery();
-                    if editor.live.is_active() {
-                        let debounce = match editor.checkpoint.get() {
-                            #[cfg(feature = "texyon-preview")]
-                            CheckpointStatus::Cold
-                            | CheckpointStatus::Ready
-                            | CheckpointStatus::Used
-                                if editor.fast_preview_ready() =>
-                            {
-                                0
-                            }
-                            CheckpointStatus::Cold => 220,
-                            CheckpointStatus::Ready | CheckpointStatus::Used => 10,
-                            CheckpointStatus::Fast => 0,
-                        };
-                        editor.queue_preview(true, Duration::from_millis(debounce));
-                    } else {
-                        editor.invalidate_preview();
-                    }
+                    let debounce = match editor.checkpoint.get() {
+                        #[cfg(feature = "texyon-preview")]
+                        CheckpointStatus::Cold
+                        | CheckpointStatus::Ready
+                        | CheckpointStatus::Used
+                            if editor.fast_preview_ready() =>
+                        {
+                            0
+                        }
+                        CheckpointStatus::Cold => 220,
+                        CheckpointStatus::Ready | CheckpointStatus::Used => 10,
+                        CheckpointStatus::Fast => 0,
+                    };
+                    editor.source_preview_changed(Duration::from_millis(debounce));
                 }
             }
         });
@@ -1263,15 +1382,16 @@ impl Editor {
         });
     }
 
-    fn source_changed_on_disk(&self, scope: &str, path: &str, file: &gio::File) {
+    fn source_changed_on_disk(self: &Rc<Self>, scope: &str, path: &str, file: &gio::File) {
         let mut workspace = self.workspace.borrow_mut();
-        if workspace
+        let Some(project) = workspace
             .project
-            .as_ref()
-            .is_none_or(|project| project.scope != scope)
-        {
+            .clone()
+            .filter(|project| project.scope == scope)
+        else {
             return;
-        }
+        };
+        let active = workspace.active.as_deref() == Some(path);
         let Some(document) = workspace.documents.get_mut(path) else {
             return;
         };
@@ -1283,15 +1403,39 @@ impl Editor {
             )
             .ok()
             .and_then(|info| info.etag());
-        if document.etag == current_etag {
+        if current_etag.is_some() && document.etag == current_etag && !document.conflicted {
+            return;
+        }
+        if !document.buffer.is_modified()
+            && let Ok(mut updated) = Self::load_document(&project, path)
+        {
+            let old = &document.buffer;
+            let cursor = old.iter_at_mark(&old.get_insert()).offset();
+            let selection = old.iter_at_mark(&old.selection_bound()).offset();
+            let at = |offset: i32| {
+                updated
+                    .buffer
+                    .iter_at_offset(offset.min(updated.buffer.char_count()))
+            };
+            updated.buffer.select_range(&at(cursor), &at(selection));
+            self.connect_document(&project, path, &mut updated);
+            *document = updated;
+            let buffer = document.buffer.clone();
+            drop(workspace);
+            if active {
+                self.source.set_buffer(Some(&buffer));
+                self.update_source_status();
+                self.update_position();
+                self.schedule_spelling();
+            }
+            self.queue_index_update(path);
+            self.source_preview_changed(Duration::ZERO);
             return;
         }
         document.conflicted = true;
-        if workspace.active.as_deref() == Some(path) {
+        if active {
             drop(workspace);
-            self.invalidate_preview();
-            self.status
-                .set_text("Source changed on disk · Ctrl+Shift+R to compare");
+            self.note_source_conflict();
         }
     }
 
@@ -1309,10 +1453,10 @@ impl Editor {
             let Some(project) = &workspace.project else {
                 return false;
             };
-            workspace
-                .active
-                .as_ref()
-                .is_some_and(|chapter| self.active_connection().fast_ready(&project.scope, chapter))
+            workspace.active.as_ref().is_some_and(|chapter| {
+                self.active_connection()
+                    .fast_ready(&self.preview_scope.get().project(project), chapter)
+            })
         })
     }
 
@@ -1349,9 +1493,10 @@ impl Editor {
         self.update_source_status();
         match result {
             Ok(()) => {
-                self.status.set_text("Saved");
-                if self.live.is_active() && self.pager.get().is_none() {
-                    self.queue_preview(true, Duration::ZERO);
+                if self.manual_build.get().is_some() || self.preview_outdated.get() {
+                    self.source_preview_changed(Duration::ZERO);
+                } else {
+                    self.status.set_text("Saved");
                 }
                 if let Err(error) = recovery {
                     self.report(format!("Could not update recovery drafts. {error}"), None);
@@ -1536,9 +1681,7 @@ impl Editor {
         }
         self.write_recovery()?;
         pending.discard()?;
-        if self.live.is_active() {
-            self.queue_preview(true, Duration::ZERO);
-        }
+        self.source_preview_changed(Duration::ZERO);
         Ok(())
     }
 
@@ -1609,9 +1752,7 @@ impl Editor {
                 }
                 editor.activate_document(&path, false);
                 editor.schedule_recovery();
-                if editor.live.is_active() {
-                    editor.queue_preview(true, Duration::ZERO);
-                }
+                editor.source_preview_changed(Duration::ZERO);
             }
         });
         dialog.present();
@@ -1662,7 +1803,80 @@ impl Editor {
         }
     }
 
-    fn invalidate_preview(&self) -> u64 {
+    pub(super) fn source_preview_changed(self: &Rc<Self>, delay: Duration) {
+        self.preview_outdated.set(true);
+        if self.manual_build.get().is_some() {
+            self.manual_build.set(Some(ManualBuild::NewerEdits));
+            self.status
+                .set_text("Building PDF… · Newer edits are pending");
+        } else if self.live.is_active() {
+            self.queue_preview(true, delay);
+        } else {
+            if self.pager.get().is_some_and(|pager| pager.draft) {
+                self.cancel_preview_run();
+                self.discard_document_draft();
+            }
+            self.preview_quality.set_text("Previous");
+            self.status
+                .set_text("PDF out of date · Click Build or press Ctrl+Enter");
+        }
+    }
+
+    fn note_source_conflict(&self) {
+        self.preview_outdated.set(true);
+        if self.manual_build.get().is_some() {
+            self.manual_build.set(Some(ManualBuild::NewerEdits));
+        } else {
+            self.invalidate_preview();
+        }
+        self.status
+            .set_text("Source changed on disk · Ctrl+Shift+R to compare");
+    }
+
+    fn manual_preview(self: &Rc<Self>) {
+        if self.manual_build.get().is_some() {
+            self.finish_manual_build();
+            self.cancel_preview_run();
+            self.discard_document_draft();
+            self.schedule_strip();
+            self.preview_outdated.set(true);
+            self.preview_quality.set_text("Previous");
+            self.status
+                .set_text("Build canceled · Ctrl+Enter to build again");
+            return;
+        }
+        let Some(generation) = self.prepare_preview("Building PDF…", true) else {
+            return;
+        };
+        self.discard_document_draft();
+        self.manual_build.set(Some(ManualBuild::Current));
+        self.refresh.set_label("Cancel");
+        self.refresh
+            .set_tooltip_text(Some("Cancel the build (Ctrl+Enter)"));
+        self.schedule_strip();
+        self.start_preview(generation, true, self.live.is_active(), true);
+    }
+
+    fn finish_manual_build(&self) -> Option<ManualBuild> {
+        let build = self.manual_build.take();
+        if build.is_some() {
+            self.refresh.set_label("Build");
+            self.refresh
+                .set_tooltip_text(Some("Build the PDF from the current source (Ctrl+Enter)"));
+        }
+        build
+    }
+
+    fn discard_document_draft(&self) {
+        if self.pager.get().is_some_and(|pager| pager.draft) {
+            self.pager.set(None);
+            self.strip.reset();
+            self.paper.set_visible_child_name("page");
+            self.update_pager();
+        }
+    }
+
+    fn cancel_preview_run(&self) -> u64 {
         self.cancel_prewarm();
         if let Some(timer) = self.debounce.borrow_mut().take() {
             timer.remove();
@@ -1672,14 +1886,27 @@ impl Editor {
         }
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        self.pager.set(None);
         self.strip.cancel();
+        self.browsing.set(false);
+        self.source_lookup_pending.set(false);
+        generation
+    }
+
+    fn invalidate_preview(&self) -> u64 {
+        let generation = self.cancel_preview_run();
+        self.pager.set(None);
         if self.marks.borrow_mut().take().is_some() {
             self.mark_layer.set_visible(false);
             self.strip.clear_marks();
         }
-        self.browsing.set(false);
         self.update_pager();
+        if self.strip_visible() {
+            if let Some((_, previous)) = self.last_verified.borrow().as_ref() {
+                self.present_paintable(previous);
+            } else {
+                self.paper.set_visible_child_name("page");
+            }
+        }
         if self.picture.paintable().is_some() {
             self.page_title.set_text("Previous preview");
             self.preview_quality.set_text("Previous");
@@ -1692,29 +1919,44 @@ impl Editor {
     }
 
     fn queue_preview_with_prewarm(self: &Rc<Self>, focused: bool, delay: Duration, prewarm: bool) {
-        if self.workspace.borrow().project.is_none() {
+        if self.manual_build.get().is_some() {
             return;
         }
-        let generation = self.invalidate_preview();
-        if let Some(error) = self.project_build_error.borrow().clone() {
-            self.report(error, None);
+        let Some(generation) = self.prepare_preview("Updating preview…", false) else {
             return;
-        }
-        self.diagnostic.set_visible(false);
-        self.status.set_text("Updating preview…");
-        self.empty
-            .set_description(Some("Compiling the current source…"));
+        };
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local_once(delay, move || {
             if let Some(editor) = weak.upgrade() {
                 editor.debounce.borrow_mut().take();
-                editor.start_preview(generation, focused, prewarm);
+                editor.start_preview(generation, focused, prewarm, false);
             }
         });
         *self.debounce.borrow_mut() = Some(timer);
     }
 
-    fn start_preview(&self, generation: u64, focused: bool, prewarm: bool) {
+    fn prepare_preview(&self, status: &str, manual: bool) -> Option<u64> {
+        self.workspace.borrow().project.as_ref()?;
+        let generation = if manual {
+            // The currently displayed PDF stays in its own scope until a build succeeds.
+            let generation = self.cancel_preview_run();
+            self.update_pager();
+            generation
+        } else {
+            self.invalidate_preview()
+        };
+        if let Some(error) = self.project_build_error.borrow().clone() {
+            self.report(error, None);
+            return None;
+        }
+        self.diagnostic.set_visible(false);
+        self.status.set_text(status);
+        self.empty
+            .set_description(Some("Compiling the current source…"));
+        Some(generation)
+    }
+
+    fn start_preview(&self, generation: u64, focused: bool, prewarm: bool, manual: bool) {
         let workspace = self.workspace.borrow();
         let Some(project) = workspace.project.clone() else {
             return;
@@ -1741,7 +1983,8 @@ impl Editor {
             .filter(|(_, doc)| doc.buffer.is_modified())
             .map(|(path, doc)| (path.clone(), source_text(&doc.buffer).as_bytes().to_vec()))
             .collect();
-        let cache = (buffers.is_empty() && focus.is_none()).then(first_preview::directory);
+        let cache =
+            (!manual && buffers.is_empty() && focus.is_none()).then(first_preview::directory);
         let show_saved = self.picture.paintable().is_none();
         let recent: Vec<_> = self
             .recent_drafts
@@ -1752,6 +1995,8 @@ impl Editor {
         let connection = self.active_connection();
         let events = self.events.clone();
         let trace = self.trace_previews;
+        let current_scope = self.preview_scope.get();
+        let verified_source = self.verified_source.get();
         *self.preview_task.borrow_mut() = Some(self.runtime.spawn(async move {
             let result = async {
                 let capture = Instant::now();
@@ -1781,6 +2026,13 @@ impl Editor {
                         BuildError::new(Stage::Snapshot, ErrorCode::StorageError, error.to_string())
                     })??;
                 trace_interval(trace, "preview.snapshot", capture);
+                let captured_snapshot = snapshot.manifest().snapshot_sha256;
+                let scope = if manual && verified_source != Some(captured_snapshot) {
+                    current_scope.alternate()
+                } else {
+                    current_scope
+                };
+                let project_scope = scope.project(&project);
                 let already_saved = saved.is_some();
 
                 if let Some(png) = saved {
@@ -1795,7 +2047,10 @@ impl Editor {
                         return Ok(());
                     }
                 }
-                let restored = if can_restore && let Some(identity) = &draft {
+                let restored = if !manual
+                    && can_restore
+                    && let Some(identity) = &draft
+                {
                     let (displayed, wait) = oneshot::channel();
                     events
                         .send(EngineMessage::RestoreDraft(
@@ -1808,15 +2063,6 @@ impl Editor {
                 } else {
                     false
                 };
-                let draft_started = Instant::now();
-                let local = if already_saved || restored {
-                    None
-                } else {
-                    connection
-                        .local_draft(&project.scope, &snapshot, focus.as_ref())
-                        .await
-                };
-                trace_interval(trace, "preview.local_draft", draft_started);
                 let update = |page: PreviewPage, ready| {
                     if let Some(directory) = &cache
                         && page.quality == "verified"
@@ -1830,40 +2076,94 @@ impl Editor {
                         });
                     }
                     let identity = page.checkpoint.then(|| draft.clone()).flatten();
-                    let _ = events.send(EngineMessage::Page(generation, page, ready, identity));
+                    let _ = events.send(EngineMessage::Page(
+                        generation,
+                        scope,
+                        captured_snapshot,
+                        page,
+                        ready,
+                        identity,
+                    ));
                 };
-                let local_attempted = local.is_some();
-                if let Some(Ok(page)) = local {
-                    let checkpoint = page.frame.checkpoint;
-                    let _ = events.send(EngineMessage::LocalDraft(generation, page, draft.clone()));
-                    if checkpoint {
-                        // A newer keystroke cancels this task. Give typing a
-                        // short pause before starting full verification.
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                let local = async {
+                    if manual || already_saved || restored {
+                        return false;
                     }
-                }
-                let socket = connection.ready().await.map_err(connection_error)?;
-                let result =
-                    if local_attempted || (restored || already_saved) && connection.is_hosted() {
-                        client::watch_preview_after_draft(
-                            socket,
-                            &project.scope,
-                            &snapshot,
-                            focus.as_ref(),
-                            update,
-                        )
-                        .await
+                    let started = Instant::now();
+                    let page = connection
+                        .local_draft(&project_scope, &snapshot, focus.as_ref())
+                        .await;
+                    trace_interval(trace, "preview.local_draft", started);
+                    if let Some(Ok(page)) = page {
+                        let checkpoint = page.frame.checkpoint;
+                        let _ =
+                            events.send(EngineMessage::LocalDraft(generation, page, draft.clone()));
+                        if checkpoint {
+                            // A newer keystroke cancels this task before full verification starts.
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        true
                     } else {
-                        client::watch_preview_with_readiness(
-                            socket,
-                            &project.scope,
-                            &snapshot,
-                            focus.as_ref(),
-                            true,
-                            update,
-                        )
-                        .await
-                    };
+                        false
+                    }
+                };
+                let watch = async |verify_only| {
+                    let socket = connection.ready().await.map_err(connection_error)?;
+                    let mut retries = 0;
+                    loop {
+                        let result = if verify_only {
+                            client::watch_preview_after_draft(
+                                socket,
+                                &project_scope,
+                                &snapshot,
+                                focus.as_ref(),
+                                update,
+                            )
+                            .await
+                        } else {
+                            client::watch_preview_with_readiness(
+                                socket,
+                                &project_scope,
+                                &snapshot,
+                                focus.as_ref(),
+                                true,
+                                update,
+                            )
+                            .await
+                        };
+                        if retries == 2
+                            || !result.as_ref().is_err_and(|error| {
+                                error.code == ErrorCode::ResourceLimit && error.retryable
+                            })
+                        {
+                            break result;
+                        }
+                        retries += 1;
+                        tokio::time::sleep(Duration::from_millis(100 * retries)).await;
+                    }
+                };
+                let parallel_title = snapshot
+                    .file(&snapshot.manifest().root)
+                    .and_then(|root| std::str::from_utf8(root).ok())
+                    .is_some_and(|root| root.lines().any(|line| line.trim() == "\\frontmatter"));
+                let result = if !manual
+                    && !focused
+                    && show_saved
+                    && !already_saved
+                    && connection.is_hosted()
+                    && parallel_title
+                {
+                    // The title preview and the first full XeLaTeX pass do separate work.
+                    tokio::join!(local, watch(true)).1
+                } else {
+                    let local_shown = local.await;
+                    watch(
+                        manual
+                            || local_shown
+                            || (restored || already_saved) && connection.is_hosted(),
+                    )
+                    .await
+                };
                 if result.is_ok()
                     && prewarm
                     && connection.is_hosted()
@@ -1872,7 +2172,7 @@ impl Editor {
                 {
                     let _ = events.send(EngineMessage::Prewarm(
                         generation,
-                        project.scope,
+                        project_scope.into_owned(),
                         snapshot,
                         focus,
                     ));
@@ -2005,7 +2305,8 @@ impl Editor {
                 if generation == self.generation.get() =>
             {
                 if self.show_page(glib::Bytes::from_owned(png)).is_ok() {
-                    self.last_verified.replace(self.picture.paintable());
+                    self.last_verified
+                        .replace(self.picture.paintable().map(|texture| (1, texture)));
                     self.page_title.set_text("Page 1");
                     self.preview_quality.set_text("Saved");
                     self.status.set_text("Saved verified preview");
@@ -2032,7 +2333,7 @@ impl Editor {
                 }
             }
             EngineMessage::LocalDraft(generation, draft, identity)
-                if generation == self.generation.get() =>
+                if generation == self.generation.get() && self.pager.get().is_none() =>
             {
                 let LocalDraft {
                     frame: page,
@@ -2112,9 +2413,58 @@ impl Editor {
                     Err(error) => self.report(format!("Could not display preview. {error}"), None),
                 }
             }
-            EngineMessage::Page(generation, page, ready, identity)
+            EngineMessage::Page(generation, scope, captured_snapshot, page, ready, identity)
                 if generation == self.generation.get() =>
             {
+                if page.scope == "document_draft" {
+                    if self.pager.get().is_none()
+                        && let (Some(index), Some(count)) = (page.physical_page, page.page_count)
+                        && let Ok(texture) =
+                            gdk::Texture::from_bytes(&glib::Bytes::from_owned(page.png))
+                    {
+                        let requested = self
+                            .resume_pdf
+                            .get()
+                            .filter(|pdf| pdf.snapshot == captured_snapshot)
+                            .map(|pdf| pdf.page)
+                            .or_else(|| {
+                                self.last_verified
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|(previous, _)| *previous)
+                            })
+                            .unwrap_or(index)
+                            .clamp(1, count);
+                        let pager = Pager {
+                            scope,
+                            revision: page.revision,
+                            snapshot: page.snapshot,
+                            page: index,
+                            count,
+                            draft: true,
+                        };
+                        self.present_texture(&texture);
+                        self.pager.set(Some(pager));
+                        self.preview_quality.set_text("Draft");
+                        self.status
+                            .set_text("Draft PDF · Checking references and layout…");
+                        self.trace_preview(generation, "document_draft", "provisional", false);
+                        if self.settings.borrow().continuous_pdf {
+                            let displayed = Pager {
+                                page: requested,
+                                ..pager
+                            };
+                            self.pager.set(Some(displayed));
+                            self.show_strip(displayed, Some(index), texture);
+                        }
+                        self.update_pager();
+                    }
+                    return;
+                }
+                let manual = (page.quality == "verified")
+                    .then(|| self.finish_manual_build())
+                    .flatten();
+                let newer_edits = manual == Some(ManualBuild::NewerEdits);
                 match self.show_page(glib::Bytes::from_owned(page.png)) {
                     Ok(()) => {
                         self.preview_quality
@@ -2139,25 +2489,61 @@ impl Editor {
                         if let (Some(index), Some(count)) = (page.physical_page, page.page_count)
                             && page.quality == "verified"
                         {
-                            self.last_verified.replace(self.picture.paintable());
+                            self.strip.cancel();
+                            self.browsing.set(false);
+                            self.source_lookup_pending.set(false);
+                            self.mark_layer.set_visible(false);
+                            self.marks.take();
+                            self.preview_scope.set(scope);
+                            self.verified_source.set(Some(captured_snapshot));
+                            let resumed = self
+                                .resume_pdf
+                                .take()
+                                .filter(|pdf| pdf.snapshot == captured_snapshot);
+                            self.preview_outdated.set(newer_edits);
+                            if newer_edits {
+                                self.preview_quality.set_text("Previous");
+                            }
+                            let physical_page =
+                                if let Some(draft) = self.pager.get().filter(|pager| pager.draft) {
+                                    draft.page.min(count)
+                                } else if let Some(pdf) = resumed {
+                                    pdf.page.clamp(1, count)
+                                } else if page.source_miss {
+                                    self.last_verified
+                                        .borrow()
+                                        .as_ref()
+                                        .map_or(index, |(previous, _)| (*previous).min(count))
+                                } else {
+                                    index
+                                };
+                            self.last_verified
+                                .replace(self.picture.paintable().map(|texture| (index, texture)));
                             let pager = Pager {
+                                scope,
                                 revision: page.revision,
                                 snapshot: page.snapshot,
                                 page: index,
                                 count,
+                                draft: false,
                             };
                             let previous = self.pager.replace(Some(pager));
                             if self.settings.borrow().continuous_pdf
                                 && let Some(texture) =
                                     self.picture.paintable().and_downcast::<gdk::Texture>()
                             {
-                                self.show_strip(pager, texture);
+                                let displayed = Pager {
+                                    page: physical_page,
+                                    ..pager
+                                };
+                                self.pager.set(Some(displayed));
+                                self.show_strip(displayed, Some(index), texture);
+                            } else if physical_page != index {
+                                self.request_single_page(pager, physical_page, None);
                             }
                             self.update_pager();
-                            if previous.is_none_or(|current| {
-                                current.revision != pager.revision
-                                    || current.snapshot != pager.snapshot
-                            }) {
+                            self.schedule_position();
+                            if previous.is_none_or(|current| !current.same_document(pager)) {
                                 self.navigation.problems.clear();
                                 self.show_warnings(pager);
                             }
@@ -2169,7 +2555,11 @@ impl Editor {
                             None => format!("Chapter draft · page {}", page.local_page),
                         };
                         self.page_title.set_text(&text);
-                        self.status.set_text(if page.source_miss {
+                        self.status.set_text(if newer_edits {
+                            "Build complete · Newer edits are pending"
+                        } else if self.browsing.get() {
+                            "Rendering page…"
+                        } else if page.source_miss {
                             "Preview verified · cursor has no mapped page"
                         } else if page.quality == "verified" {
                             "Preview verified"
@@ -2181,12 +2571,19 @@ impl Editor {
                     }
                     Err(error) => self.report(format!("Could not display preview. {error}"), None),
                 }
+                if newer_edits && self.live.is_active() {
+                    self.queue_preview(true, Duration::from_millis(220));
+                }
             }
             EngineMessage::PreviewFailed(generation, error)
                 if generation == self.generation.get() =>
             {
-                if let Some(previous) = self.last_verified.borrow().as_ref() {
-                    if self.picture.paintable().as_ref() != Some(previous) {
+                let newer_edits = self.finish_manual_build() == Some(ManualBuild::NewerEdits);
+                self.discard_document_draft();
+                if let Some((_, previous)) = self.last_verified.borrow().as_ref() {
+                    if self.pager.get().is_none()
+                        && self.picture.paintable().as_ref() != Some(previous)
+                    {
                         self.present_paintable(previous);
                     }
                     self.page_title.set_text("Previous preview");
@@ -2197,6 +2594,9 @@ impl Editor {
                 self.report_build_error(error);
                 self.empty
                     .set_description(Some("See the build message below."));
+                if newer_edits && self.live.is_active() {
+                    self.queue_preview(true, Duration::from_millis(220));
+                }
             }
             EngineMessage::StripPage(generation, serial, page, result)
                 if generation == self.generation.get() && serial == self.strip.serial() =>
@@ -2210,10 +2610,16 @@ impl Editor {
                 match result.and_then(|png| self.show_page(png).map_err(|error| error.to_string()))
                 {
                     Ok(()) => {
-                        self.last_verified.replace(self.picture.paintable());
+                        let mut draft = false;
                         if let Some(pager) = self.pager.get() {
+                            draft = pager.draft;
                             self.pager.set(Some(Pager { page, ..pager }));
                         }
+                        if !draft {
+                            self.last_verified
+                                .replace(self.picture.paintable().map(|texture| (page, texture)));
+                        }
+                        self.schedule_position();
                         if self.marks.borrow().is_some() {
                             self.mark_layer.queue_draw();
                         }
@@ -2230,7 +2636,13 @@ impl Editor {
                         } else {
                             self.preview_scroll.vadjustment().set_value(0.0);
                         }
-                        self.status.set_text("Preview verified");
+                        if draft {
+                            self.status
+                                .set_text("Draft PDF · Checking references and layout…");
+                        } else if !self.preview_outdated.get() && self.manual_build.get().is_none()
+                        {
+                            self.status.set_text("Preview verified");
+                        }
                     }
                     Err(error) => self.report(error, None),
                 }
@@ -2239,10 +2651,13 @@ impl Editor {
             EngineMessage::Jump(generation, serial, pager, reveal, result)
                 if generation == self.generation.get()
                     && serial == self.source_lookup.get()
-                    && self.pager.get().is_some_and(|active| {
-                        active.revision == pager.revision && active.snapshot == pager.snapshot
-                    }) =>
+                    && self
+                        .pager
+                        .get()
+                        .is_some_and(|active| active.same_document(pager)) =>
             {
+                self.source_lookup_pending.set(false);
+                self.schedule_strip();
                 match result {
                     Ok(Some(location)) => {
                         self.jump_to_location(&location);
@@ -2432,27 +2847,23 @@ impl Editor {
         };
         self.browsing.set(true);
         self.update_pager();
-        self.status.set_text("Rendering page…");
-        self.diagnostic.set_visible(false);
+        if !pager.draft && self.manual_build.get().is_none() && !self.diagnostic.is_visible() {
+            self.status.set_text("Rendering page…");
+        }
         let generation = self.generation.get();
         let serial = self.strip.serial();
         let connection = self.active_connection();
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = async {
-                let socket = connection.ready().await?;
-                let bytes = client::verified_page(
-                    socket,
-                    &project.scope,
+            let result = connection
+                .page_raster(
+                    &pager.scope.project(&project),
                     pager.revision,
                     pager.snapshot,
                     page,
+                    pager.draft,
                 )
-                .await
-                .map_err(|error| error.message)?;
-                Ok(glib::Bytes::from_owned(bytes))
-            }
-            .await;
+                .await;
             let _ = events.send(EngineMessage::Browse(
                 generation, serial, page, match_y, result,
             ));
@@ -2540,7 +2951,7 @@ impl Editor {
 
     fn locate_source(&self, x: f64, y: f64) {
         let (Some(pager), Some(texture), Some(project)) = (
-            self.pager.get(),
+            self.pager.get().filter(|pager| !pager.draft),
             self.picture.paintable(),
             self.workspace.borrow().project.clone(),
         ) else {
@@ -2557,19 +2968,20 @@ impl Editor {
                 x,
                 y,
             };
-            self.lookup_source(&project.scope, pager, position, false);
+            self.lookup_source(&pager.scope.project(&project), pager, position, false);
         }
     }
 
     fn show_pdf_find(self: &Rc<Self>) {
-        let (Some(pager), Some(project)) =
-            (self.pager.get(), self.workspace.borrow().project.clone())
-        else {
+        let (Some(pager), Some(project)) = (
+            self.pager.get().filter(|pager| !pager.draft),
+            self.workspace.borrow().project.clone(),
+        ) else {
             self.status
                 .set_text("Verify the current document before searching its PDF");
             return;
         };
-        let scope = project.scope.clone();
+        let scope = pager.scope.project(&project).into_owned();
         let generation = self.generation.get();
         let weak = Rc::downgrade(self);
         crate::pdf_find::present(
@@ -2577,16 +2989,14 @@ impl Editor {
             &self.runtime,
             crate::pdf_find::Target {
                 engine: self.active_connection(),
-                project: project.scope,
+                project: scope.clone(),
                 revision: pager.revision,
                 snapshot: pager.snapshot,
             },
             move |hit, hits, source| {
                 let Some(editor) = weak.upgrade() else { return };
                 let Some(active) = editor.pager.get().filter(|active| {
-                    editor.generation.get() == generation
-                        && active.revision == pager.revision
-                        && active.snapshot == pager.snapshot
+                    editor.generation.get() == generation && active.same_document(pager)
                 }) else {
                     editor
                         .status
@@ -2619,18 +3029,16 @@ impl Editor {
         let generation = self.generation.get();
         let serial = self.source_lookup.get() + 1;
         self.source_lookup.set(serial);
+        self.source_lookup_pending.set(true);
+        if self.strip_visible() {
+            self.strip.cancel_render();
+        }
         let connection = self.active_connection();
         let events = self.events.clone();
         let project = project.to_owned();
         let reveal = reveal.then_some((position.page, position.y));
         self.runtime.spawn(async move {
-            let result = async {
-                let socket = connection.ready().await?;
-                client::verified_source(socket, &project, position)
-                    .await
-                    .map_err(|error| error.message)
-            }
-            .await;
+            let result = connection.verified_source(&project, position).await;
             let _ = events.send(EngineMessage::Jump(
                 generation, serial, pager, reveal, result,
             ));
@@ -2683,7 +3091,7 @@ impl Editor {
         self.browsing.set(false);
         if continuous {
             if let Some(texture) = self.picture.paintable().and_downcast::<gdk::Texture>() {
-                self.show_strip(pager, texture);
+                self.show_strip(pager, None, texture);
             }
         } else {
             let texture = self.strip.current_texture(pager.page);
@@ -2806,6 +3214,9 @@ fn page_position(
 
 impl Drop for Editor {
     fn drop(&mut self) {
+        if let Some(about) = self.about.take() {
+            about.destroy();
+        }
         self.cancel_prewarm();
         if let Some(timer) = self.recovery_timer.get_mut().take() {
             timer.remove();

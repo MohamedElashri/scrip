@@ -169,17 +169,15 @@ impl Editor {
         self.batch_edit.set(false);
         self.schedule_spelling();
         self.schedule_recovery();
-        if self.live.is_active() {
-            self.queue_preview(true, Duration::ZERO);
-        } else {
-            self.invalidate_preview();
-        }
+        self.source_preview_changed(Duration::ZERO);
         self.update_source_status();
-        self.status.set_text(&format!(
-            "Replaced {} matches in {} files · Unsaved",
-            plan.matches.len(),
-            plan.files.len()
-        ));
+        if self.manual_build.get().is_none() {
+            self.status.set_text(&format!(
+                "Replaced {} matches in {} files · Unsaved",
+                plan.matches.len(),
+                plan.files.len()
+            ));
+        }
         Ok(())
     }
 }
@@ -692,21 +690,23 @@ impl Editor {
         self.refresh_project_files(project.clone())?;
         self.activate_document(to, true);
         self.schedule_recovery();
-        if from.is_some() && self.live.is_active() {
-            self.queue_preview(true, Duration::ZERO);
+        if from.is_some() {
+            self.source_preview_changed(Duration::ZERO);
         }
-        self.status.set_text(if from.is_some() {
-            "Source moved · Review references to the original path"
-        } else {
-            "Source file created"
-        });
+        if self.manual_build.get().is_none() {
+            self.status.set_text(if from.is_some() {
+                "Source moved · Review references to the original path"
+            } else {
+                "Source file created"
+            });
+        }
         Ok(())
     }
 
     fn refresh_project_files(self: &Rc<Self>, project: Project) -> Result<(), String> {
         let files = project.files()?;
-        self.files.populate(&files);
-        self.rows.replace(files.clone());
+        self.files.populate(&files.sources);
+        self.rows.replace(files.sources.clone());
         self.start_project_index(project, files);
         let changed: Vec<_> = self
             .workspace

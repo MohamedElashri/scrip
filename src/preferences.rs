@@ -18,50 +18,86 @@ struct Controls {
     indent_with_spaces: gtk::Switch,
     live_preview: gtk::Switch,
     continuous_pdf: gtk::Switch,
+    reopen_recent_project: gtk::Switch,
 }
 
 impl Controls {
-    fn add_to(page: &adw::PreferencesPage) -> Self {
-        let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
+    fn add_to(window: &adw::PreferencesWindow) -> (Self, adw::ActionRow) {
+        let appearance = category(
+            window,
+            "Appearance",
+            "preferences-desktop-appearance-symbolic",
+        );
+        let colors = adw::PreferencesGroup::new();
         let labels = Theme::CHOICES.map(|(_, label)| label);
         let theme = adw::ComboRow::builder()
             .title("Theme")
             .model(&gtk::StringList::new(&labels))
             .build();
-        appearance.add(&theme);
-        page.add(&appearance);
+        colors.add(&theme);
+        appearance.add(&colors);
 
-        let editor = adw::PreferencesGroup::builder().title("Editor").build();
+        let fonts = category(window, "Fonts", "preferences-desktop-font-symbolic");
+        let editor_font = adw::PreferencesGroup::builder()
+            .title("Source editor")
+            .build();
         let font = gtk::FontButton::new();
         font.set_level(gtk::FontChooserLevel::FAMILY);
         font.set_title("Choose Editor Font");
         font.set_use_size(false);
-        add_row(&editor, "Font family", &font);
-        let font_size = spin(&editor, "Font size (pt)", FONT_SIZE_MIN, FONT_SIZE_MAX);
-        let line_numbers = toggle(&editor, "Line numbers");
-        let wrap_lines = toggle(&editor, "Wrap long lines");
-        let highlight_current_line = toggle(&editor, "Highlight current line");
-        let tab_width = spin(&editor, "Tab width", TAB_WIDTH_MIN, TAB_WIDTH_MAX);
-        let indent_with_spaces = toggle(&editor, "Insert spaces instead of tabs");
-        page.add(&editor);
+        add_row(&editor_font, "Font family", &font);
+        let font_size = spin(&editor_font, "Font size (pt)", FONT_SIZE_MIN, FONT_SIZE_MAX);
+        fonts.add(&editor_font);
 
-        let preview = adw::PreferencesGroup::builder().title("Preview").build();
-        let live_preview = toggle(&preview, "Live preview");
-        let continuous_pdf = toggle(&preview, "Continuous PDF scrolling");
-        page.add(&preview);
+        let editor = category(window, "Editor", "accessories-text-editor-symbolic");
+        let display = adw::PreferencesGroup::builder().title("Display").build();
+        let line_numbers = toggle(&display, "Line numbers");
+        let wrap_lines = toggle(&display, "Wrap long lines");
+        let highlight_current_line = toggle(&display, "Highlight current line");
+        editor.add(&display);
+        let indentation = adw::PreferencesGroup::builder()
+            .title("Indentation")
+            .build();
+        let tab_width = spin(&indentation, "Tab width", TAB_WIDTH_MIN, TAB_WIDTH_MAX);
+        let indent_with_spaces = toggle(&indentation, "Insert spaces instead of tabs");
+        editor.add(&indentation);
 
-        Self {
-            theme,
-            font,
-            font_size,
-            line_numbers,
-            wrap_lines,
-            highlight_current_line,
-            tab_width,
-            indent_with_spaces,
-            live_preview,
-            continuous_pdf,
-        }
+        let preview = category(window, "Preview", "document-print-preview-symbolic");
+        let pdf = adw::PreferencesGroup::new();
+        let live_preview = toggle(&pdf, "Live preview");
+        let continuous_pdf = toggle(&pdf, "Continuous PDF scrolling");
+        preview.add(&pdf);
+
+        let general = category(window, "General", "emblem-system-symbolic");
+        let startup = adw::PreferencesGroup::builder().title("Startup").build();
+        let reopen_recent_project = toggle(&startup, "Reopen the last project");
+        general.add(&startup);
+        let defaults = adw::PreferencesGroup::new();
+        let reset = adw::ActionRow::builder()
+            .title("Restore defaults")
+            .subtitle("Reset settings in every category.")
+            .activatable(true)
+            .build();
+        reset.add_suffix(&gtk::Image::from_icon_name("edit-undo-symbolic"));
+        defaults.add(&reset);
+        general.add(&defaults);
+
+        (
+            Self {
+                theme,
+                font,
+                font_size,
+                line_numbers,
+                wrap_lines,
+                highlight_current_line,
+                tab_width,
+                indent_with_spaces,
+                live_preview,
+                continuous_pdf,
+                reopen_recent_project,
+            },
+            reset,
+        )
     }
 
     fn set(&self, settings: &Settings) {
@@ -82,6 +118,8 @@ impl Controls {
             .set_active(settings.indent_with_spaces);
         self.live_preview.set_active(settings.live_preview);
         self.continuous_pdf.set_active(settings.continuous_pdf);
+        self.reopen_recent_project
+            .set_active(settings.reopen_recent_project);
     }
 
     fn settings(&self) -> Settings {
@@ -104,6 +142,7 @@ impl Controls {
             indent_with_spaces: self.indent_with_spaces.is_active(),
             live_preview: self.live_preview.is_active(),
             continuous_pdf: self.continuous_pdf.is_active(),
+            reopen_recent_project: self.reopen_recent_project.is_active(),
         }
     }
 }
@@ -113,9 +152,10 @@ pub fn show(
     settings: &Settings,
     update: impl Fn(Settings) -> io::Result<()> + 'static,
 ) {
-    let window = page_window(parent, "Preferences", 540, 760);
-    let page = adw::PreferencesPage::new();
-    let controls = Rc::new(Controls::add_to(&page));
+    let window = page_window(parent, "Preferences", 680, 440);
+    window.set_search_enabled(true);
+    let (controls, reset) = Controls::add_to(&window);
+    let controls = Rc::new(controls);
     controls.set(settings);
     let resetting = Rc::new(Cell::new(false));
     let publish = Rc::new({
@@ -155,28 +195,31 @@ pub fn show(
         &controls.indent_with_spaces,
         &controls.live_preview,
         &controls.continuous_pdf,
+        &controls.reopen_recent_project,
     ] {
         let publish = publish.clone();
         switch.connect_active_notify(move |_| publish());
     }
 
-    let defaults = adw::PreferencesGroup::new();
-    let reset = gtk::Button::with_label("Restore defaults");
-    reset.add_css_class("flat");
-    reset.set_halign(gtk::Align::End);
-    reset.connect_clicked(move |_| {
+    reset.connect_activated(move |_| {
         resetting.set(true);
         controls.set(&Settings::default());
         resetting.set(false);
         publish();
     });
-    defaults.add(&reset);
-    page.add(&defaults);
-    window.add(&page);
     window.present();
 }
 
-pub fn show_about(parent: &adw::ApplicationWindow, profile: &str) {
+fn category(window: &adw::PreferencesWindow, title: &str, icon: &str) -> adw::PreferencesPage {
+    let page = adw::PreferencesPage::builder()
+        .title(title)
+        .icon_name(icon)
+        .build();
+    window.add(&page);
+    page
+}
+
+pub fn show_about_details(parent: &impl IsA<gtk::Window>, profile: &str) {
     let debug_info = format!(
         "Scrip {}\nGTK {}.{}.{}\nlibadwaita {}.{}.{}\nGtkSourceView {}.{}.{}\nhlatex profile {profile}",
         env!("CARGO_PKG_VERSION"),
@@ -191,12 +234,12 @@ pub fn show_about(parent: &adw::ApplicationWindow, profile: &str) {
         sourceview::micro_version(),
     );
     let window = adw::AboutWindow::builder()
-        .title("About Scrip")
+        .title("Scrip Information")
         .transient_for(parent)
         .modal(true)
         .destroy_with_parent(true)
         .application_name("Scrip")
-        .application_icon("accessories-text-editor")
+        .application_icon(crate::APP_ID)
         .developer_name("Mohamed Elashri")
         .license_type(gtk::License::Apache20)
         .website("https://github.com/MohamedElashri/scrip")
@@ -236,7 +279,7 @@ pub fn show_shortcuts(parent: &adw::ApplicationWindow) {
                 ("Find in PDF", "find-pdf"),
                 ("Complete citation or reference", "complete-key"),
                 ("Go to definition", "goto-definition"),
-                ("Preview at cursor", "preview"),
+                ("Build or cancel PDF", "preview"),
                 ("Show Problems", "problems"),
                 ("Increase font size", "increase-font"),
                 ("Decrease font size", "decrease-font"),

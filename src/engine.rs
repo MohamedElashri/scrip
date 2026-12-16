@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -5,11 +6,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hlatex::model::BuildError;
+use hlatex::model::{BuildError, ErrorCode, Location, Sha256Digest};
 use hlatex::profile::Profile;
 use hlatex::runner::{Anchor, Cancellation};
-use hlatex::service::{HostedFrame, HostedPreviews};
+use hlatex::service::{HostedFrame, HostedPreviews, PreviewPosition};
 use hlatex::snapshot::{Snapshot, SnapshotCache};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::Bytes;
+use hyper::{Request, StatusCode};
+use hyper_util::rt::TokioIo;
 
 #[derive(Clone)]
 pub struct Connection {
@@ -229,6 +234,36 @@ impl Connection {
         Ok(socket)
     }
 
+    pub async fn page_raster(
+        &self,
+        project: &str,
+        revision: i64,
+        snapshot: Sha256Digest,
+        page: usize,
+        draft: bool,
+    ) -> Result<gtk::glib::Bytes, String> {
+        let socket = self.ready().await?;
+        retry_renderer(|| async {
+            if draft {
+                draft_raster(socket, project, revision, snapshot, page).await
+            } else {
+                hlatex::service::client::verified_page(socket, project, revision, snapshot, page)
+                    .await
+            }
+        })
+        .await
+        .map(gtk::glib::Bytes::from_owned)
+    }
+
+    pub async fn verified_source(
+        &self,
+        project: &str,
+        position: PreviewPosition,
+    ) -> Result<Option<Location>, String> {
+        let socket = self.ready().await?;
+        retry_renderer(|| hlatex::service::client::verified_source(socket, project, position)).await
+    }
+
     fn hosted_renderer(&self) -> Option<HostedPreviews> {
         let mut previews = self.startup.as_ref()?.previews.lock().ok()?;
         if previews.renderer.is_none() {
@@ -295,6 +330,93 @@ impl Connection {
     }
 }
 
+async fn draft_raster(
+    socket: &Path,
+    project: &str,
+    revision: i64,
+    snapshot: Sha256Digest,
+    page: usize,
+) -> Result<Bytes, BuildError> {
+    let failed = |message: String| {
+        BuildError::new(
+            hlatex::model::Stage::Runner,
+            ErrorCode::StorageError,
+            message,
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let transport = tokio::net::UnixStream::connect(socket)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let (mut client, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(transport))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        tokio::spawn(connection);
+        let request = Request::get(format!(
+            "/v1/projects/draft-page?revision={revision}&snapshot={snapshot}&page={page}"
+        ))
+        .header("host", "localhost")
+        .header("x-hlatex-project", project)
+        .header("connection", "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(|error| failed(error.to_string()))?;
+        let response = client
+            .send_request(request)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let mut error = BuildError::new(
+                hlatex::model::Stage::Runner,
+                ErrorCode::ResourceLimit,
+                "preview renderer is busy",
+            );
+            error.retryable = true;
+            return Err(error);
+        }
+        if !response.status().is_success() {
+            return Err(failed(format!(
+                "Document draft page unavailable ({})",
+                response.status()
+            )));
+        }
+        let bytes = Limited::new(response.into_body(), 64 * 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .to_bytes();
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(failed("Document draft returned an invalid PNG".into()));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| failed("Document draft page request timed out".into()))?
+}
+
+// Page renders and SyncTeX lookups share a renderer. Retry temporary admission failures.
+async fn retry_renderer<T, Request>(mut request: impl FnMut() -> Request) -> Result<T, String>
+where
+    Request: Future<Output = Result<T, BuildError>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut delay = Duration::from_millis(40);
+    loop {
+        match request().await {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.code == ErrorCode::ResourceLimit
+                    && error.retryable
+                    && Instant::now() + delay < deadline =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(640));
+            }
+            Err(error) => return Err(error.message),
+        }
+    }
+}
+
 impl Drop for HostedEngine {
     fn drop(&mut self) {
         self.cancellation.cancel();
@@ -312,6 +434,18 @@ pub struct Project {
     pub scope: String,
     pub excluded: Vec<String>,
     snapshots: Arc<Mutex<SnapshotCache>>,
+}
+
+pub struct ProjectFiles {
+    pub sources: Vec<String>,
+    pub directories: BTreeSet<PathBuf>,
+}
+
+pub fn indexable_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("tex" | "sty" | "cls" | "bib")
+    )
 }
 
 impl Project {
@@ -376,24 +510,28 @@ impl Project {
         Ok(snapshot)
     }
 
-    pub fn files(&self) -> Result<Vec<String>, String> {
-        let mut pending = vec![self.directory.clone()];
-        let mut files = vec![self.root.clone()];
+    pub fn includes(&self, path: &Path) -> bool {
+        !self
+            .excluded
+            .iter()
+            .any(|excluded| path.starts_with(excluded))
+    }
+
+    pub fn files(&self) -> Result<ProjectFiles, String> {
+        let mut pending = vec![PathBuf::new()];
+        let mut directories = BTreeSet::new();
+        let mut sources = vec![self.root.clone()];
         let mut scanned = 0;
         while let Some(directory) = pending.pop() {
-            for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+            for entry in std::fs::read_dir(self.directory.join(&directory))
+                .map_err(|error| error.to_string())?
+            {
                 let entry = entry.map_err(|error| error.to_string())?;
-                let path = entry.path();
-                let Some(relative) = path
-                    .strip_prefix(&self.directory)
-                    .ok()
-                    .and_then(Path::to_str)
-                else {
+                let path = directory.join(entry.file_name());
+                let Some(relative) = path.to_str() else {
                     continue;
                 };
-                if self.excluded.iter().any(|excluded| excluded == relative)
-                    || relative == self.root
-                {
+                if !self.includes(&path) || relative == self.root {
                     continue;
                 }
                 scanned += 1;
@@ -403,17 +541,72 @@ impl Project {
                 let kind = entry.file_type().map_err(|error| error.to_string())?;
                 if kind.is_dir() {
                     pending.push(path);
-                } else if kind.is_file()
-                    && matches!(
-                        path.extension().and_then(|ext| ext.to_str()),
-                        Some("tex" | "sty" | "bib" | "cls")
-                    )
-                {
-                    files.push(relative.into());
+                } else if kind.is_file() && indexable_path(&path) {
+                    sources.push(relative.into());
                 }
             }
+            directories.insert(directory);
         }
-        files[1..].sort_unstable();
-        Ok(files)
+        sources[1..].sort_unstable();
+        Ok(ProjectFiles {
+            sources,
+            directories,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn retries_an_admission_failure_when_loading_a_pdf_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("engine.sock");
+        let snapshot = Sha256Digest::of(b"paper");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let replies: [(&str, &[u8]); 2] = [
+                (
+                    "429 Too Many Requests",
+                    br#"{"error":"preview renderer is busy"}"#,
+                ),
+                ("200 OK", b"\x89PNG\r\n\x1a\n"),
+            ];
+            for (status, body) in replies {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut peer);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /v1/projects/page?"));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                peer.write_all(header.as_bytes()).unwrap();
+                peer.write_all(body).unwrap();
+            }
+        });
+        let engine =
+            Connection::external(Profile::resolve("tl-xe-academic-1").unwrap(), Some(socket));
+        let page = runtime
+            .block_on(engine.page_raster("paper", 1, snapshot, 12, false))
+            .unwrap();
+        assert_eq!(page.as_ref(), b"\x89PNG\r\n\x1a\n");
+        server.join().unwrap();
     }
 }
