@@ -215,6 +215,8 @@ pub fn show_shortcuts(parent: &adw::ApplicationWindow) {
             "Project",
             &[
                 ("Open project", "open"),
+                ("New project", "new-project"),
+                ("Rename or move source", "move-file"),
                 ("Save all", "save"),
                 ("Export PDF", "export"),
             ][..],
@@ -223,7 +225,13 @@ pub fn show_shortcuts(parent: &adw::ApplicationWindow) {
             "Editor",
             &[
                 ("Find in this file", "find"),
+                ("Find in Project", "find-project"),
+                ("Quick Open", "quick-open"),
+                ("Find in PDF", "find-pdf"),
+                ("Complete citation or reference", "complete-key"),
+                ("Go to definition", "goto-definition"),
                 ("Preview at cursor", "preview"),
+                ("Show Problems", "problems"),
                 ("Increase font size", "increase-font"),
                 ("Decrease font size", "decrease-font"),
                 ("Reset font size", "reset-font"),

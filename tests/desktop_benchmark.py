@@ -157,6 +157,16 @@ def page_image(app):
     return hashlib.sha256(pixels).digest()
 
 
+def rendered_updates(log_path, offset):
+    with log_path.open("rb") as trace:
+        trace.seek(offset)
+        updates = [
+            json.loads(line.split(b" ", 1)[1]) for line in trace
+            if line.startswith(b"scrip-preview ") and line.endswith(b"\n")
+        ]
+    return [update for update in updates if update["quality"] != "ready"]
+
+
 def run(binary, directory, kind, edits, chapter_dwell_ms):
     root, target = project(directory / kind, kind)
     env = dict(os.environ, GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi",
@@ -216,17 +226,14 @@ def run(binary, directory, kind, edits, chapter_dwell_ms):
                 trace_start = log_path.stat().st_size
                 started = time.monotonic()
                 xdotool("type", "--clearmodifiers", "--delay", "0", f" Measured edit {index + 1}.")
-                wait_for(lambda: (current := page_image(app)) and current != previous,
+                wait_for(lambda: rendered_updates(log_path, trace_start)
+                         and (current := page_image(app)) and current != previous,
                          "changed preview pixels")
                 painted = milliseconds(started)
                 chapter_draft = named(app, "Chapter draft") is not None
                 wait_for(lambda: named(app, "Preview verified"), "verified edit")
                 verified_ms = milliseconds(started)
-                with log_path.open("rb") as trace:
-                    trace.seek(trace_start)
-                    updates = [json.loads(line.split(b" ", 1)[1]) for line in trace
-                               if line.startswith(b"scrip-preview ") and line.endswith(b"\n")]
-                    updates = [update for update in updates if update["quality"] != "ready"]
+                updates = rendered_updates(log_path, trace_start)
                 samples.append({"painted_ms": painted,
                                 "chapter_draft": chapter_draft, "verified_ms": verified_ms,
                                 "checkpoint": any(update["checkpoint"] for update in updates)

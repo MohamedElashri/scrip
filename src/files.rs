@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -19,26 +21,47 @@ struct Node {
 pub struct Files {
     pub view: gtk::ListView,
     selection: gtk::SingleSelection,
+    context: Rc<RefCell<Option<Context>>>,
 }
+
+type Context = Box<dyn Fn(&str, bool, &gtk::Widget, f64, f64)>;
 
 impl Files {
     pub fn new() -> Self {
+        let context: Rc<RefCell<Option<Context>>> = Rc::default();
         let factory = gtk::SignalListItemFactory::new();
-        factory.connect_setup(|_, object| {
-            let item = object.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = gtk::TreeExpander::new();
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-            let icon = gtk::Image::new();
-            icon.add_css_class("dim-label");
-            let text = gtk::Label::builder()
-                .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .xalign(0.0)
-                .hexpand(true)
-                .build();
-            content.append(&icon);
-            content.append(&text);
-            row.set_child(Some(&content));
-            item.set_child(Some(&row));
+        factory.connect_setup({
+            let context = context.clone();
+            move |_, object| {
+                let item = object.downcast_ref::<gtk::ListItem>().unwrap();
+                let row = gtk::TreeExpander::new();
+                let content = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+                let icon = gtk::Image::new();
+                icon.add_css_class("dim-label");
+                let text = gtk::Label::builder()
+                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .build();
+                content.append(&icon);
+                content.append(&text);
+                row.set_child(Some(&content));
+                let click = gtk::GestureClick::new();
+                click.set_button(gtk::gdk::BUTTON_SECONDARY);
+                let context = context.clone();
+                click.connect_pressed(move |gesture, _, x, y| {
+                    if let Some(widget) = gesture.widget()
+                        && let Some(expander) = widget.downcast_ref::<gtk::TreeExpander>()
+                        && let Some(row) = expander.list_row()
+                        && let Some(path) = node_path(&row)
+                        && let Some(action) = context.borrow().as_ref()
+                    {
+                        action(&path, row.is_expandable(), &widget, x, y);
+                    }
+                });
+                row.add_controller(click);
+                item.set_child(Some(&row));
+            }
         });
         factory.connect_bind(|_, object| {
             let item = object.downcast_ref::<gtk::ListItem>().unwrap();
@@ -67,7 +90,15 @@ impl Files {
         let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
         view.set_single_click_activate(true);
         view.add_css_class("file-list");
-        Self { view, selection }
+        Self {
+            view,
+            selection,
+            context,
+        }
+    }
+
+    pub fn connect_context(&self, callback: impl Fn(&str, bool, &gtk::Widget, f64, f64) + 'static) {
+        self.context.replace(Some(Box::new(callback)));
     }
 
     pub fn populate(&self, paths: &[String]) {

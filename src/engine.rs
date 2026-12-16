@@ -16,6 +16,13 @@ pub struct Connection {
     pub socket: Option<PathBuf>,
     pub profile: Profile,
     startup: Option<Arc<Startup>>,
+    host: Option<Arc<HostConfig>>,
+}
+
+struct HostConfig {
+    archive: PathBuf,
+    runsc: PathBuf,
+    live_checkpoints: bool,
 }
 
 pub struct LocalDraft {
@@ -46,6 +53,7 @@ impl Connection {
             profile,
             socket,
             startup: None,
+            host: None,
         }
     }
 
@@ -56,6 +64,11 @@ impl Connection {
         state: Option<PathBuf>,
         live_checkpoints: bool,
     ) -> std::io::Result<(Self, HostedEngine)> {
+        let host = Arc::new(HostConfig {
+            archive: archive.clone(),
+            runsc: runsc.clone(),
+            live_checkpoints,
+        });
         // A short private path keeps the Unix socket within sockaddr_un's path limit.
         let temporary = state
             .is_none()
@@ -128,6 +141,7 @@ impl Connection {
                 socket: Some(directory.join("service.sock")),
                 profile,
                 startup: Some(startup.clone()),
+                host: Some(host),
             },
             HostedEngine {
                 cancellation,
@@ -135,6 +149,39 @@ impl Connection {
                 thread: Some(thread),
             },
         ))
+    }
+
+    pub fn for_project(
+        &self,
+        options: &crate::project_options::Options,
+    ) -> Result<Option<(Self, HostedEngine)>, String> {
+        let profile = options.profile.as_deref().unwrap_or(self.profile.id());
+        let Some(host) = &self.host else {
+            if profile != self.profile.id() && self.socket.is_some() {
+                return Err(format!(
+                    "This project uses {profile}. The connected service uses {}.",
+                    self.profile.id()
+                ));
+            }
+            return Ok(None);
+        };
+        let archive = options.runtime.as_ref().unwrap_or(&host.archive);
+        if profile == self.profile.id() && archive == &host.archive {
+            return Ok(None);
+        }
+        let profile = Profile::resolve(profile).map_err(|error| error.message)?;
+        if !archive.is_absolute() || !archive.exists() {
+            return Err("Choose an existing pinned runtime directory or archive.".into());
+        }
+        Self::host(
+            profile,
+            archive.clone(),
+            host.runsc.clone(),
+            None,
+            host.live_checkpoints,
+        )
+        .map(Some)
+        .map_err(|error| error.to_string())
     }
 
     pub fn start(&self) {

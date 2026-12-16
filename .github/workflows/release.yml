@@ -23,7 +23,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev
       - run: rustup toolchain install 1.92.0 --profile minimal --component rust-docs
       - run: rustup default 1.92.0
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --features texyon-preview
       - name: Package Scrip against the locked engine
         run: |
           manifest=$(cargo metadata --locked --format-version 1 |

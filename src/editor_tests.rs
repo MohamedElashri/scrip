@@ -50,8 +50,17 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     let original = "\\noindent Original page.\\par\n\nAnother paragraph.\\par\n";
     fs::write(&chapter, original).unwrap();
     fs::write(
+        project.path().join("chapters/results.tex"),
+        "\\section{Measured field}\\label{sec:field}\nThe magnetic field was measured on Tuesday.\n",
+    ).unwrap();
+    fs::write(
+        project.path().join("sources.bib"),
+        "@article{field2025, title={Field measurements}, author={Ada Test}, year={2025}}",
+    )
+    .unwrap();
+    fs::write(
         &path,
-        "\\documentclass{article}\n\\usepackage[margin=1in]{geometry}\n\\pagestyle{empty}\n\\begin{document}\n\\input{chapters/part}\n\\end{document}\n",
+        "\\documentclass{article}\n\\usepackage[margin=1in]{geometry}\n\\pagestyle{empty}\n\\begin{document}\n\\PackageWarning{fixture}{Review this source}\n\\input{chapters/part}\n\\newpage\n\\input{chapters/results}\n\\end{document}\n",
     ).unwrap();
 
     adw::init().unwrap();
@@ -92,13 +101,8 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         editor.diagnostic.label(),
     );
     let initial = preview(&editor);
-    let texture = editor.picture.paintable().unwrap();
-    let width = f64::from(editor.picture.width());
-    let height = f64::from(editor.picture.height());
-    let raster_width = f64::from(texture.intrinsic_width());
-    let raster_height = f64::from(texture.intrinsic_height());
-    let scale = (width / raster_width).min(height / raster_height);
     let active = editor.pager.get().unwrap();
+    assert_eq!(editor.preview_quality.text(), "Verified");
     let scope = editor
         .workspace
         .borrow()
@@ -107,6 +111,7 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         .unwrap()
         .scope
         .clone();
+    check_pdf_search(&editor);
     let mapped = worker
         .block_on(async {
             let socket = editor.connection.ready().await.unwrap();
@@ -114,6 +119,24 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
             assert_eq!(info.protocol, 1);
             assert_eq!(info.version, hlatex::VERSION);
             assert_eq!(info.profile, "tl-xe-academic-1");
+            let details = hlatex::service::client::verified_details(
+                socket,
+                &scope,
+                active.revision,
+                active.snapshot,
+            )
+            .await
+            .unwrap();
+            assert!(
+                details
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.message.contains("Review this source"))
+            );
+            let bytes = hlatex::service::client::download_verified_pdf(socket, &scope, details.pdf)
+                .await
+                .unwrap();
+            assert!(bytes.starts_with(b"%PDF-"));
             hlatex::service::client::verified_source(
                 socket,
                 &scope,
@@ -130,6 +153,13 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         })
         .unwrap();
     assert_eq!(mapped.path, "chapters/part.tex");
+    let texture = editor.picture.paintable().unwrap();
+    let width = f64::from(editor.picture.width());
+    let height = f64::from(editor.picture.height());
+    let raster_width = f64::from(texture.intrinsic_width());
+    let raster_height = f64::from(texture.intrinsic_height());
+    let scale = (width / raster_width).min(height / raster_height);
+    assert!(scale > 0.0, "the preview has no allocated page");
     editor.locate_source(
         (width - raster_width * scale) / 2.0 + 101.0 * scale,
         (height - raster_height * scale) / 2.0 + 105.0 * scale,
@@ -138,6 +168,7 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         wait_for(
             || editor.workspace.borrow().active.as_deref() == Some("chapters/part.tex")
                 || editor.diagnostic.is_visible()
+                || editor.status.text() == "No source at this preview location"
         ) && editor.workspace.borrow().active.as_deref() == Some("chapters/part.tex"),
         "could not jump to included source: {} ({:?})",
         editor.status.text(),
@@ -146,6 +177,16 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     let buffer = editor.source.buffer();
     buffer.set_text(&original.replace("Original page.", "\\undefinedScripTestCommand"));
     assert!(wait_for(|| editor.diagnostic.is_visible()));
+    assert_eq!(editor.preview_quality.text(), "Previous");
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.problems", None).unwrap();
+    assert_eq!(
+        editor.navigation.panel.visible_child_name().as_deref(),
+        Some("problems")
+    );
+    assert_eq!(
+        editor.navigation.problems.location(0).unwrap().path,
+        "chapters/part.tex"
+    );
     assert_eq!(preview(&editor), initial);
     check_diagnostics(&editor);
 
@@ -157,12 +198,27 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     );
     assert!(!editor.diagnostic.is_visible());
     assert_eq!(fs::read_to_string(&chapter).unwrap(), original);
+    worker.block_on(async {
+        let socket = editor.connection.ready().await.unwrap();
+        let stale = hlatex::service::client::search_pdf(
+            socket,
+            &scope,
+            active.revision,
+            active.snapshot,
+            "magnetic",
+        )
+        .await;
+        assert!(stale.is_err());
+    });
 
     let output = tempfile::tempdir().unwrap();
     let pdf = output.path().join("export.pdf");
     editor.start_export(pdf.clone());
     assert!(wait_for(|| pdf.is_file() || editor.diagnostic.is_visible()));
     assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+    assert!(wait_for(
+        || editor.project_options.borrow().export.as_ref() == Some(&pdf)
+    ));
 
     let replacement = project.path().join("replacement.tex");
     fs::write(&replacement, "Edited by another program.\n").unwrap();
@@ -208,7 +264,283 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
         reloaded.text(&reloaded.start_iter(), &reloaded.end_iter(), true),
         "Edited by another program.\n",
     );
+    check_navigation(&editor, &path);
+    check_project_search_and_file_actions(&editor);
+    #[cfg(feature = "texyon-preview")]
+    if std::env::var("HLATEX_TEST_FAST_PREVIEW").as_deref() == Ok("1") {
+        check_accelerated_chapter(&editor);
+    }
     editor.window.destroy();
+}
+
+#[cfg(feature = "texyon-preview")]
+fn check_accelerated_chapter(editor: &std::rc::Rc<Editor>) {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().join("main.tex");
+    fs::write(
+        &root,
+        concat!(
+            "\\documentclass{book}\n\\begin{document}\n\\frontmatter\n\\tableofcontents\n",
+            "\\mainmatter\n\\input{first}\n\\input{last}\n\\end{document}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("first.tex"),
+        "\\chapter{First}\nIntroductory text.\n",
+    )
+    .unwrap();
+    let last = project.path().join("last.tex");
+    let original = format!(
+        "\\chapter{{Last}}\n{}",
+        "A sentence to typeset before the edit.\\par\n".repeat(90)
+    );
+    fs::write(&last, &original).unwrap();
+    editor.open_project(&root);
+    editor.live.set_active(true);
+    assert!(wait_for(
+        || editor.pager.get().is_some() || editor.diagnostic.is_visible()
+    ));
+    assert!(
+        editor.pager.get().is_some(),
+        "{:?}",
+        editor.diagnostic.label()
+    );
+    editor.activate_document("last.tex", false);
+    let buffer = editor.source.buffer();
+    buffer.place_cursor(&buffer.iter_at_line(80).unwrap());
+    editor.queue_preview_with_prewarm(true, Duration::ZERO, true);
+    assert!(
+        wait_for(|| editor.fast_preview_ready()),
+        "the packaged TeXyoN worker did not warm"
+    );
+    buffer.insert_at_cursor("An unsaved late edit. ");
+    assert!(wait_for(
+        || editor.checkpoint.get() == super::CheckpointStatus::Fast
+    ));
+    assert_eq!(editor.preview_quality.text(), "Draft");
+    assert!(wait_for(|| editor.pager.get().is_some()));
+    assert_eq!(fs::read_to_string(&last).unwrap(), original);
+}
+
+fn dialog(title: &str) -> gtk::Dialog {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+        .find(|window| window.title().as_deref() == Some(title))
+        .unwrap()
+}
+
+fn search_widgets(dialog: &gtk::Dialog) -> (gtk::SearchEntry, gtk::ListBox) {
+    let entry = dialog
+        .content_area()
+        .first_child()
+        .and_downcast::<gtk::SearchEntry>()
+        .unwrap();
+    let scroll = entry
+        .next_sibling()
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = scroll.child().and_downcast::<gtk::Viewport>().unwrap();
+    (
+        entry,
+        viewport.child().and_downcast::<gtk::ListBox>().unwrap(),
+    )
+}
+
+fn check_pdf_search(editor: &Editor) {
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.find-pdf", None).unwrap();
+    let dialog = dialog("Find in PDF");
+    let (entry, list) = search_widgets(&dialog);
+    entry.set_text("MAGNETIC field");
+    dialog.response(gtk::ResponseType::Accept);
+    assert!(wait_for(|| list.selected_row().is_some()));
+    let hit = list.row_at_index(0).unwrap().child().unwrap();
+    assert_eq!(
+        hit.last_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .text(),
+        "Page 2"
+    );
+    dialog.response(gtk::ResponseType::Apply);
+    assert!(editor.marks.borrow().is_some());
+    assert!(wait_for(
+        || editor.workspace.borrow().active.as_deref() == Some("chapters/results.tex")
+    ));
+    assert!(wait_for(|| editor
+        .pager
+        .get()
+        .is_some_and(|pager| pager.page == 2)));
+    editor.browse(1);
+    assert!(wait_for(|| editor
+        .pager
+        .get()
+        .is_some_and(|pager| pager.page == 1)));
+}
+
+fn check_project_search_and_file_actions(editor: &std::rc::Rc<Editor>) {
+    let parent = tempfile::tempdir().unwrap();
+    let root = crate::project_options::create_starter(parent.path(), "Example", "article").unwrap();
+    let project_directory = root.parent().unwrap();
+    let part = project_directory.join("part.tex");
+    fs::write(&part, "Second original\n").unwrap();
+    editor.live.set_active(false);
+    editor.open_project(project_directory);
+    dialog("Choose Main Source").response(gtk::ResponseType::Accept);
+    assert_eq!(
+        editor.workspace.borrow().active.as_deref(),
+        Some("main.tex")
+    );
+    editor
+        .source
+        .buffer()
+        .set_text("First original from memory");
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.find-project", None).unwrap();
+    let dialog = dialog("Find in Project");
+    let entry = dialog
+        .content_area()
+        .first_child()
+        .and_downcast::<gtk::SearchEntry>()
+        .unwrap();
+    let options = entry.next_sibling().and_downcast::<gtk::Box>().unwrap();
+    let replace = options
+        .first_child()
+        .unwrap()
+        .next_sibling()
+        .and_downcast::<gtk::CheckButton>()
+        .unwrap();
+    replace.set_active(true);
+    let replacement = replace.next_sibling().and_downcast::<gtk::Entry>().unwrap();
+    entry.set_text("original");
+    replacement.set_text("revised");
+    dialog.response(gtk::ResponseType::Accept);
+    let apply = dialog
+        .widget_for_response(gtk::ResponseType::Apply)
+        .unwrap();
+    assert!(wait_for(|| apply.is_sensitive()));
+    assert!(super::source_text(&editor.source.buffer()).contains("original"));
+    fs::write(&part, "Second original from disk\n").unwrap();
+    dialog.response(gtk::ResponseType::Apply);
+    assert!(dialog.is_visible());
+    assert_eq!(
+        super::source_text(&editor.source.buffer()),
+        "First original from memory"
+    );
+    fs::write(&part, "Second original\n").unwrap();
+    dialog.response(gtk::ResponseType::Accept);
+    assert!(wait_for(|| apply.is_sensitive()));
+    dialog.response(gtk::ResponseType::Apply);
+    assert_eq!(
+        super::source_text(&editor.source.buffer()),
+        "First revised from memory"
+    );
+    assert_eq!(fs::read_to_string(&part).unwrap(), "Second original\n");
+    editor.activate_document("part.tex", false);
+    assert_eq!(
+        super::source_text(&editor.source.buffer()),
+        "Second revised\n"
+    );
+    editor.source.buffer().undo();
+    assert_eq!(
+        super::source_text(&editor.source.buffer()),
+        "Second original\n"
+    );
+    editor.source.buffer().redo();
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.move-file", None).unwrap();
+    let move_dialog = self::dialog("Rename or Move Source");
+    let content = move_dialog
+        .content_area()
+        .first_child()
+        .and_downcast::<gtk::Box>()
+        .unwrap();
+    let field = content.first_child().and_downcast::<gtk::Box>().unwrap();
+    let path_entry = field.last_child().and_downcast::<gtk::Entry>().unwrap();
+    path_entry.set_text("renamed.tex");
+    move_dialog.response(gtk::ResponseType::Accept);
+    assert!(!part.exists());
+    assert_eq!(
+        editor.workspace.borrow().active.as_deref(),
+        Some("renamed.tex")
+    );
+    assert_eq!(
+        super::source_text(&editor.source.buffer()),
+        "Second revised\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project_directory.join("renamed.tex")).unwrap(),
+        "Second original\n"
+    );
+    assert!(editor.save_all());
+    assert_eq!(
+        fs::read_to_string(project_directory.join("renamed.tex")).unwrap(),
+        "Second revised\n"
+    );
+    if matches!(crate::spelling::check("Helo", "en_US"), Ok(ranges) if ranges.len() == 1 && ranges[0] == (0..4))
+    {
+        gtk::prelude::WidgetExt::activate_action(&editor.window, "win.document-spelling", None)
+            .unwrap();
+        let spelling = self::dialog("Document Spelling");
+        let content = spelling
+            .content_area()
+            .first_child()
+            .and_downcast::<gtk::Box>()
+            .unwrap();
+        let field = content.first_child().and_downcast::<gtk::Box>().unwrap();
+        field
+            .last_child()
+            .and_downcast::<gtk::Entry>()
+            .unwrap()
+            .set_text("en_US");
+        spelling.response(gtk::ResponseType::Accept);
+        let buffer = editor.source.buffer();
+        buffer.set_text("Helo world \\label{spelldummy}");
+        assert!(wait_for(|| buffer.start_iter().tags().iter().any(|tag| {
+            tag.name().as_deref() == Some(crate::spelling::TAG)
+        })));
+        assert!(
+            buffer
+                .iter_at_offset(20)
+                .tags()
+                .iter()
+                .all(|tag| { tag.name().as_deref() != Some(crate::spelling::TAG) })
+        );
+    }
+}
+
+fn check_navigation(editor: &std::rc::Rc<Editor>, root: &std::path::Path) {
+    assert!(wait_for(|| editor
+        .navigation
+        .index
+        .borrow()
+        .symbols()
+        .any(|entry| entry.name == "field2025")));
+    editor.navigation.panel.set_visible_child_name("outline");
+    let header = editor.navigation.outline.location(0).unwrap();
+    assert_eq!(header.path, "chapters/results.tex");
+    gtk::prelude::WidgetExt::activate_action(&editor.window, "win.quick-open", None).unwrap();
+    let dialog = dialog("Quick Open");
+    let (entry, _) = search_widgets(&dialog);
+    entry.set_text("sec:field");
+    entry.emit_by_name::<()>("activate", &[]);
+    let buffer = editor.source.buffer();
+    let at = buffer.iter_at_mark(&buffer.get_insert());
+    assert_eq!(
+        editor.workspace.borrow().active.as_deref(),
+        Some("chapters/results.tex")
+    );
+    let column = at.line_offset();
+    assert!(column > 0);
+    editor.open_project(root);
+    assert_eq!(
+        editor.workspace.borrow().active.as_deref(),
+        Some("chapters/results.tex")
+    );
+    let buffer = editor.source.buffer();
+    assert_eq!(
+        buffer.iter_at_mark(&buffer.get_insert()).line_offset(),
+        column
+    );
 }
 
 fn check_diagnostics(editor: &Editor) {

@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev xvfb xauth zstd desktop-file-utils
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev xvfb xauth zstd desktop-file-utils enchant-2 hunspell-en-us
       - run: rustup toolchain install 1.92.0 --profile minimal
       - run: rustup default 1.92.0
       - name: Locate the locked engine checkout
@@ -46,14 +46,15 @@ jobs:
           echo "HLATEX_SOURCE=$(dirname "$manifest")" >>"$GITHUB_ENV"
       - run: '"$HLATEX_SOURCE/packaging/test-host.sh"'
       - run: HLATEX_KEEP_DOWNLOADS=1 "$HLATEX_SOURCE/packaging/fetch-runtime.sh" academic "$RUNNER_TEMP/hlatex-runtime"
-      - name: Verify live editing and error recovery in GTK
+      - name: Verify editing, project workflows, and recovery in GTK
         run: |
           export HLATEX_TEST_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-runtime/runtime.tar"
           export HLATEX_TEST_RUNSC="$RUNNER_TEMP/hlatex-runtime/gvisor/runsc"
-          xvfb-run -a cargo test --release --locked -- --ignored --test-threads=1
+          export HLATEX_TEST_FAST_PREVIEW=1
+          xvfb-run -a cargo test --release --locked --features texyon-preview -- --ignored --test-threads=1
       - name: Test clean installation and upgrade of the paired binaries
         run: |
-          cargo build --release --locked
-          cargo build --release --locked --manifest-path "$HLATEX_SOURCE/Cargo.toml" --target-dir "$RUNNER_TEMP/engine"
+          cargo build --release --locked --features texyon-preview
+          cargo build --release --locked --features texyon-preview --manifest-path "$HLATEX_SOURCE/Cargo.toml" --target-dir "$RUNNER_TEMP/engine"
           HLATEX_TEST_DOWNLOADS="$RUNNER_TEMP/hlatex-runtime" \
             "$HLATEX_SOURCE/packaging/test-installer.sh" "$RUNNER_TEMP/engine/release/hlatex" target/release/scrip

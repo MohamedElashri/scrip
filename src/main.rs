@@ -1,13 +1,20 @@
+mod completion;
 mod diagnostics;
 mod engine;
 mod files;
 mod find;
 mod first_preview;
+mod navigation;
 #[cfg(feature = "texyon-preview")]
 mod page_paintable;
+mod pdf_find;
 mod preferences;
+mod project_index;
+mod project_options;
+mod project_search;
 mod recovery;
 mod settings;
+mod spelling;
 mod theme;
 mod window;
 
@@ -23,7 +30,7 @@ use hlatex::profile::{DEFAULT_PROFILE, Profile};
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    /// Top-level TeX entry point. Its parent is the project directory.
+    /// Project folder or its top-level TeX entry point.
     root: Option<PathBuf>,
     #[arg(long, default_value = DEFAULT_PROFILE, env = "HLATEX_PROFILE")]
     profile: String,

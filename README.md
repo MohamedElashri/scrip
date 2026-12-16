@@ -32,16 +32,28 @@ Scrip runs on x86-64 Linux and uses GTK 4, libadwaita, GtkSourceView 5, and SQLi
 | Action | Shortcut |
 | --- | --- |
 | Open the main `.tex` file | Ctrl+O |
+| Create a project from a starter | Ctrl+N |
+| Open a file, symbol, recent project, or command | Ctrl+P |
 | Save project files | Ctrl+S |
+| Find and replace across project sources | Ctrl+Alt+F |
+| Rename or move the active source | F2 |
+| Complete a citation or reference key | Ctrl+Space |
+| Go to a citation or reference definition | F12 |
 | Preview at the cursor | Ctrl+Enter |
+| Show build problems | Ctrl+Shift+M |
+| Find text across the verified PDF | Ctrl+Shift+F |
 | Export a verified PDF | Ctrl+Shift+E |
 | Compare the active file with its disk version | Ctrl+Shift+R |
 
-Switch between files in the project sidebar. The preview follows edits and keeps the last successful page visible if compilation fails. Open **Preferences** to change the theme, editor font, or preview behavior.
+Use **Open Project Folder** and choose the main source on the first visit. **Project Settings** remembers the main file and build profile. Right-click a source or folder in **Files** to create, rename, or move sources.
 
-Ctrl+click a verified preview to jump to the corresponding source. After an interrupted session, reopen the project to restore local drafts of your unsaved changes.
+Project search includes unsaved buffers and shows a replacement preview before applying edits. **Outline** jumps to document headings, and **Problems** links build messages to source when a location is available. Use **Build Diagnostics** to copy technical details for an issue report.
 
-Open **Build Diagnostics** from the app menu to copy the engine version, active profile, and last build error code. You can review a compiler excerpt before choosing to include it.
+The preview identifies draft, verified, saved, and previous pages. Search the verified PDF to highlight matches, or Ctrl+click a verified page to jump to source. Open the PDF in your system viewer from the app menu. **Export PDF** remembers the last destination for each project.
+
+The Linux release warms the active chapter for faster draft previews when eligible. XeLaTeX verifies the complete document and produces the exported PDF.
+
+Set the project or document spelling language with an installed `enchant-2` dictionary. **Preferences** controls the theme, editor font, and live preview. After an interrupted session, reopen the project to recover unsaved edits.
 
 ## Build from source
 

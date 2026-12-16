@@ -1,0 +1,268 @@
+use std::cell::RefCell;
+use std::fs::{self, DirBuilder};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+use hlatex::build::BuildWarning;
+use hlatex::model::{BuildError, Location};
+use hlatex::service::{PdfMatch, client};
+
+use super::{Editor, Pager};
+use crate::navigation;
+
+pub(super) struct Problems {
+    pub view: gtk::ListBox,
+    locations: RefCell<Vec<Option<Location>>>,
+}
+
+impl Problems {
+    pub fn new() -> Self {
+        let view = gtk::ListBox::new();
+        view.add_css_class("file-list");
+        let empty = gtk::Label::builder()
+            .label("No build problems")
+            .margin_top(12)
+            .wrap(true)
+            .build();
+        empty.add_css_class("dim-label");
+        view.set_placeholder(Some(&empty));
+        Self {
+            view,
+            locations: RefCell::default(),
+        }
+    }
+
+    pub fn location(&self, index: usize) -> Option<Location> {
+        self.locations.borrow().get(index)?.clone()
+    }
+
+    pub fn clear(&self) {
+        if !self.locations.borrow().is_empty() {
+            navigation::clear(&self.view);
+            self.locations.borrow_mut().clear();
+        }
+    }
+
+    pub fn warnings(&self, warnings: Vec<BuildWarning>) {
+        self.clear();
+        for warning in warnings {
+            self.push("Warning", &warning.message, warning.location);
+        }
+    }
+
+    pub fn error(&self, error: &BuildError) {
+        self.clear();
+        self.push("Error", &error.message, error.location.clone());
+        for detail in error
+            .related
+            .iter()
+            .filter(|item| item.location.is_some())
+            .take(24)
+        {
+            self.push("Error", &detail.message, detail.location.clone());
+        }
+    }
+
+    fn push(&self, severity: &str, message: &str, location: Option<Location>) {
+        let place = location.as_ref().map(|location| {
+            location.line.map_or_else(
+                || location.path.clone(),
+                |line| format!("{}:{line}", location.path),
+            )
+        });
+        let title = place.as_ref().map_or_else(
+            || severity.to_owned(),
+            |place| format!("{severity} · {place}"),
+        );
+        let row = gtk::ListBoxRow::new();
+        let contents = navigation::row(&title, message);
+        contents.set_tooltip_text(Some(message));
+        row.set_activatable(location.is_some());
+        row.set_child(Some(&contents));
+        self.view.append(&row);
+        self.locations.borrow_mut().push(location);
+    }
+}
+
+pub(super) struct Marks {
+    pager: Pager,
+    selected: PdfMatch,
+    hits: Vec<PdfMatch>,
+}
+
+impl Editor {
+    pub(super) fn configure_preview_tools(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.navigation
+            .problems
+            .view
+            .connect_row_activated(move |_, row| {
+                if let Some(editor) = weak.upgrade()
+                    && let Some(location) =
+                        editor.navigation.problems.location(row.index() as usize)
+                {
+                    editor.jump_to_location(&location);
+                }
+            });
+        let weak = Rc::downgrade(self);
+        self.mark_layer
+            .set_draw_func(move |_, context, width, height| {
+                let Some(editor) = weak.upgrade() else { return };
+                let (Some(pager), marks, Some(picture)) = (
+                    editor.pager.get(),
+                    editor.marks.borrow(),
+                    editor.picture.paintable(),
+                ) else {
+                    return;
+                };
+                let Some(marks) = marks.as_ref().filter(|marks| {
+                    marks.pager.revision == pager.revision && marks.pager.snapshot == pager.snapshot
+                }) else {
+                    return;
+                };
+                let size = (
+                    f64::from(picture.intrinsic_width()),
+                    f64::from(picture.intrinsic_height()),
+                );
+                if size.0 <= 0.0 || size.1 <= 0.0 {
+                    return;
+                }
+                let scale = (f64::from(width) / size.0).min(f64::from(height) / size.1);
+                let left = (f64::from(width) - size.0 * scale) / 2.0;
+                let top = (f64::from(height) - size.1 * scale) / 2.0;
+                for hit in marks.hits.iter().filter(|hit| hit.page == pager.page) {
+                    let selected = hit.page == marks.selected.page
+                        && hit.x == marks.selected.x
+                        && hit.y == marks.selected.y;
+                    context.set_source_rgba(0.96, 0.58, 0.12, if selected { 0.48 } else { 0.28 });
+                    for rect in &hit.rectangles {
+                        context.rectangle(
+                            left + rect.x * scale,
+                            top + rect.y * scale,
+                            rect.width * scale,
+                            rect.height * scale,
+                        );
+                    }
+                    let _ = context.fill();
+                }
+            });
+    }
+
+    pub(super) fn mark_search_hits(&self, pager: Pager, selected: &PdfMatch, hits: &[PdfMatch]) {
+        self.marks.replace(Some(Marks {
+            pager,
+            selected: selected.clone(),
+            hits: hits.to_vec(),
+        }));
+        self.mark_layer.set_visible(true);
+        self.mark_layer.queue_draw();
+    }
+
+    pub(super) fn show_problems(self: &Rc<Self>) {
+        self.sidebar_toggle.set_active(true);
+        self.navigation.panel.set_visible_child_name("problems");
+        self.navigation.problems.view.grab_focus();
+    }
+
+    pub(super) fn show_warnings(self: &Rc<Self>, pager: Pager) {
+        let Some(project) = self.workspace.borrow().project.clone() else {
+            return;
+        };
+        let engine = self.active_connection();
+        let generation = self.generation.get();
+        let task = self.runtime.spawn(async move {
+            let socket = engine.ready().await.ok()?;
+            client::verified_details(socket, &project.scope, pager.revision, pager.snapshot)
+                .await
+                .ok()
+        });
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(Some(report)) = task.await else { return };
+            if let Some(editor) = weak.upgrade().filter(|editor| {
+                editor.generation.get() == generation
+                    && editor.pager.get().is_some_and(|active| {
+                        active.revision == pager.revision && active.snapshot == pager.snapshot
+                    })
+            }) {
+                editor.navigation.problems.warnings(report.warnings);
+            }
+        });
+    }
+
+    pub(super) fn open_verified_in_viewer(self: &Rc<Self>) {
+        let (Some(pager), Some(project)) =
+            (self.pager.get(), self.workspace.borrow().project.clone())
+        else {
+            self.status
+                .set_text("Verify the current document before opening its PDF");
+            return;
+        };
+        let connection = self.active_connection();
+        let generation = self.generation.get();
+        let cache = glib::user_cache_dir().join("scrip/viewer");
+        let task = self.runtime.spawn(async move {
+            let socket = connection.ready().await?;
+            let report =
+                client::verified_details(socket, &project.scope, pager.revision, pager.snapshot)
+                    .await
+                    .map_err(|error| error.message)?;
+            let pdf = client::download_verified_pdf(socket, &project.scope, report.pdf)
+                .await
+                .map_err(|error| error.message)?;
+            tokio::task::spawn_blocking(move || write_viewer_pdf(cache, &project.scope, &pdf))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+        });
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(result) = task.await else { return };
+            let Some(editor) = weak
+                .upgrade()
+                .filter(|editor| editor.generation.get() == generation)
+            else {
+                return;
+            };
+            match result {
+                Ok(path) => {
+                    let uri = gio::File::for_path(path).uri();
+                    if let Err(error) =
+                        gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+                    {
+                        editor.report(
+                            format!("Could not open the system PDF viewer. {error}"),
+                            None,
+                        );
+                    }
+                }
+                Err(error) => editor.report(error, None),
+            }
+        });
+    }
+}
+
+fn write_viewer_pdf(directory: PathBuf, scope: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&directory)?;
+    let meta = fs::symlink_metadata(&directory)?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(std::io::Error::other(
+            "The PDF viewer cache must be private",
+        ));
+    }
+    let path = directory.join(format!("{scope}.pdf"));
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+    temporary.write_all(bytes)?;
+    temporary.persist(&path)?;
+    Ok(path)
+}
