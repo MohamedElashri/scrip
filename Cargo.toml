@@ -1,6 +1,6 @@
 [package]
 name = "scrip"
-version = "0.4.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/MohamedElashri/scrip"
@@ -20,7 +20,7 @@ path = "src/main.rs"
 adw = { package = "libadwaita", version = "0.8.1", features = ["v1_2"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 gtk = { package = "gtk4", version = "0.10.3", features = ["v4_6"] }
-hlatex = { git = "https://github.com/MohamedElashri/hlatex.git", tag = "v0.4.1", version = "0.4.1" }
+hlatex = { git = "https://github.com/MohamedElashri/hlatex.git", tag = "v0.1.1", version = "0.1.1" }
 regex = "1"
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

@@ -762,8 +762,8 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hlatex"
-version = "0.4.1"
-source = "git+https://github.com/MohamedElashri/hlatex.git?tag=v0.4.1#da6b4ae3911e2380e568937d33e254ac264e9154"
+version = "0.1.1"
+source = "git+https://github.com/MohamedElashri/hlatex.git?tag=v0.1.1#b2bbd032b8524b38acb5230db751f9a5813ff46c"
 dependencies = [
  "axum",
  "caseless",
@@ -1239,7 +1239,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scrip"
-version = "0.4.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "gtk4",
