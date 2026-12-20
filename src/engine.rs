@@ -201,6 +201,13 @@ impl Connection {
         self.startup.is_some()
     }
 
+    pub fn can_prepare_resident_preview(&self) -> bool {
+        cfg!(feature = "texyon-preview")
+            && self.profile.id() == "tl-xe-academic-1"
+            && self.host.as_ref().is_some_and(|host| host.live_checkpoints)
+            && std::env::var("HLATEX_TEXYON_PREVIEW").as_deref() != Ok("0")
+    }
+
     #[cfg(feature = "texyon-preview")]
     pub fn fast_ready(&self, project: &str, chapter: &str) -> bool {
         self.startup.as_ref().is_some_and(|startup| {
@@ -273,7 +280,17 @@ impl Connection {
     }
 
     pub async fn prewarm(&self, project: String, snapshot: Snapshot, focus: Anchor) -> bool {
-        match self.hosted_renderer() {
+        if self.host.as_ref().is_none_or(|host| !host.live_checkpoints) {
+            return false;
+        }
+        let renderer = if let Some(renderer) = self.hosted_renderer() {
+            Some(renderer)
+        } else if self.ready().await.is_ok() {
+            self.hosted_renderer()
+        } else {
+            None
+        };
+        match renderer {
             Some(renderer) => renderer.prewarm_chapter(project, snapshot, focus).await,
             None => false,
         }

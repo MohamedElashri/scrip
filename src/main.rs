@@ -138,6 +138,26 @@ fn run() -> Result<glib::ExitCode, Box<dyn std::error::Error>> {
             .flatten()
     });
     let profile = Profile::resolve(&args.profile)?;
+    let prepare_default = settings.live_preview
+        && root.as_ref().is_some_and(|path| {
+            path.is_file()
+                && path
+                    .canonicalize()
+                    .ok()
+                    .and_then(|root| {
+                        root.parent()
+                            .and_then(|dir| project_options::Options::load(dir).ok())
+                    })
+                    .is_none_or(|options| {
+                        options
+                            .profile
+                            .as_deref()
+                            .is_none_or(|id| id == profile.id())
+                            && options.runtime.as_deref().is_none_or(|archive| {
+                                Some(archive) == args.runtime_archive.as_deref()
+                            })
+                    })
+        });
     let cache =
         if args.runtime_archive.is_some() && args.state_dir.is_none() && !args.temporary_engine {
             engine_cache::EngineCache::acquire(&glib::user_cache_dir().join("scrip/engine")).ok()
@@ -158,13 +178,7 @@ fn run() -> Result<glib::ExitCode, Box<dyn std::error::Error>> {
         } else {
             (engine::Connection::external(profile, args.socket), None)
         };
-    if root.as_ref().is_some_and(|path| path.is_file())
-        && settings.live_preview
-        && (!first_preview::directory().is_dir()
-            || cache
-                .as_ref()
-                .is_some_and(|cache| cache.directory.join("revisions.sqlite3").is_file()))
-    {
+    if prepare_default {
         connection.start();
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

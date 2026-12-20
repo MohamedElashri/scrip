@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -21,7 +22,10 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
 
-def project(directory, kind):
+def project(directory, kind, patras):
+    if kind == "patras":
+        shutil.copytree(patras, directory)
+        return directory / "main.tex", directory / "content/introduction.tex"
     directory.mkdir()
     if kind == "article":
         preamble = r"\documentclass{article}"
@@ -167,8 +171,19 @@ def rendered_updates(log_path, offset):
     return [update for update in updates if update["quality"] != "ready"]
 
 
-def run(binary, directory, kind, edits, chapter_dwell_ms):
-    root, target = project(directory / kind, kind)
+def verified_frame(log_path, offset):
+    with log_path.open("rb") as trace:
+        trace.seek(offset)
+        for line in trace:
+            if line.startswith(b"scrip-timing ") and line.endswith(b"\n"):
+                event = json.loads(line.split(b" ", 1)[1])
+                if event["stage"] == "gtk.verified_edit_paint":
+                    return event["ms"]
+    return None
+
+
+def run(binary, directory, kind, edits, chapter_dwell_ms, patras, measure_frame):
+    root, target = project(directory / kind, kind, patras)
     env = dict(os.environ, GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi",
                GDK_DEBUG="no-portals",
                GTK_USE_PORTAL="0", GIO_USE_VFS="local", GSETTINGS_BACKEND="memory",
@@ -200,24 +215,33 @@ def run(binary, directory, kind, edits, chapter_dwell_ms):
             ], text=True).splitlines()[0]
             xdotool("windowfocus", window_id)
             contents = target.read_text()
-            candidates = [child for child in descendants(app) if child.get_name() == target.name]
-            for candidate in candidates:
-                click(candidate, window_id)
-                try:
-                    wait_for(lambda: source_view(app, contents), "the selected source", timeout=1)
-                    break
-                except RuntimeError:
-                    continue
+            if kind == "patras":
+                xdotool("key", "ctrl+p")
+                wait_for(lambda: named(app, "Quick Open"), "Quick Open dialog")
+                xdotool("type", "--clearmodifiers", str(target.relative_to(root.parent)))
+                wait_for(lambda: named(app, target.name), "nested source search result")
+                xdotool("key", "Return")
+                wait_for(lambda: source_view(app, contents), "the selected nested source")
             else:
-                detail = [(item.get_role_name(), [rect.x, rect.y, rect.width, rect.height])
-                          for item in candidates
-                          if (rect := item.get_component_iface().get_extents(Atspi.CoordType.WINDOW))]
-                raise RuntimeError(f"Could not activate {target}. Candidates: {detail}")
+                candidates = [child for child in descendants(app) if child.get_name() == target.name]
+                for candidate in candidates:
+                    click(candidate, window_id)
+                    try:
+                        wait_for(lambda: source_view(app, contents), "the selected source", timeout=1)
+                        break
+                    except RuntimeError:
+                        continue
+                else:
+                    detail = [(item.get_role_name(), [rect.x, rect.y, rect.width, rect.height])
+                              for item in candidates
+                              if (rect := item.get_component_iface().get_extents(Atspi.CoordType.WINDOW))]
+                    raise RuntimeError(f"Could not activate {target}. Candidates: {detail}")
             edit_line = 1 if kind == "article" else 8
             move_to_line(app, edit_line)
             wait_for(lambda: named(app, f"Ln {edit_line}   Col 1"), "the edit position")
-            xdotool("key", "ctrl+Return")
-            wait_for(lambda: named(app, "Preview verified"), "verified source view")
+            if kind != "patras":
+                xdotool("key", "ctrl+Return")
+                wait_for(lambda: named(app, "Preview verified"), "verified source view")
             if kind != "article" and chapter_dwell_ms:
                 time.sleep(chapter_dwell_ms / 1000)
             samples = []
@@ -234,10 +258,15 @@ def run(binary, directory, kind, edits, chapter_dwell_ms):
                 wait_for(lambda: named(app, "Preview verified"), "verified edit")
                 verified_ms = milliseconds(started)
                 updates = rendered_updates(log_path, trace_start)
-                samples.append({"painted_ms": painted,
-                                "chapter_draft": chapter_draft, "verified_ms": verified_ms,
-                                "checkpoint": any(update["checkpoint"] for update in updates)
-                                if updates else None})
+                sample = {"painted_ms": painted, "chapter_draft": chapter_draft,
+                          "verified_ms": verified_ms,
+                          "checkpoint": any(update["checkpoint"] for update in updates)
+                          if updates else None}
+                if measure_frame:
+                    sample["verified_frame_ms"] = wait_for(
+                        lambda: verified_frame(log_path, trace_start), "verified GTK frame", timeout=5
+                    )
+                samples.append(sample)
             started = time.monotonic()
             xdotool("type", "--clearmodifiers", "--delay", "0", r" \undefinedBenchmarkCommand")
             wait_for(lambda: named(app, "Action needed"), "LaTeX diagnostic")
@@ -255,14 +284,20 @@ def run(binary, directory, kind, edits, chapter_dwell_ms):
             xdotool("key", "Return")
             wait_for(output.is_file, "exported PDF")
             with output.open("rb") as pdf:
-                assert pdf.read(5) == b"%PDF-"
+                prefix = pdf.read(5)
+                assert prefix == b"%PDF-"
+                export_ms = milliseconds(started)
+                digest = hashlib.sha256(prefix)
+                for block in iter(lambda: pdf.read(1024 * 1024), b""):
+                    digest.update(block)
             phases = [json.loads(line.split(b" ", 1)[1]) for line in log_path.read_bytes().splitlines()
                       if line.startswith((b"scrip-timing ", b"hlatex-timing "))]
             return {"fixture": kind, "first_painted_ms": first_ms,
                     "initially_verified_ms": initially_verified_ms, "edit_line": edit_line,
                     "chapter_dwell_ms": chapter_dwell_ms, "edits": samples,
                     "error_ms": error_ms, "recovered_ms": recovered_ms,
-                    "export_ms": milliseconds(started), "phases": phases}
+                    "export_ms": export_ms, "export_sha256": digest.hexdigest(),
+                    "phases": phases}
         except Exception:
             print(log_path.read_text(), end="", file=sys.stderr)
             print([node.get_name() for node in descendants(app)], file=sys.stderr)
@@ -291,12 +326,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scrip", type=Path, required=True)
     parser.add_argument("--fixture", choices=("article", "thesis", "figures"), action="append")
+    parser.add_argument("--patras", type=Path, help="Path to the hlatex Patras compatibility fixture")
+    parser.add_argument("--verified-frame-limit-ms", type=int,
+                        help="Fail if any verified GTK frame reaches this edit-to-paint limit")
     parser.add_argument("--opens", type=int, default=3)
     parser.add_argument("--edits", type=int, default=10)
     parser.add_argument("--chapter-dwell-ms", type=int, default=0,
                         help="Wait after selecting the chapter to model a pause before editing")
     parser.add_argument("--output", type=argparse.FileType("w"), default=sys.stdout)
     args = parser.parse_args()
+    if args.patras and not all((args.patras / name).is_file()
+                               for name in ("main.tex", "content/introduction.tex")):
+        parser.error("--patras must point to the Patras compatibility fixture")
+    if args.verified_frame_limit_ms is not None and args.verified_frame_limit_ms <= 0:
+        parser.error("--verified-frame-limit-ms must be positive")
     if min(args.opens, args.edits) < 1:
         parser.error("opens and edits must be positive")
     if args.chapter_dwell_ms < 0:
@@ -317,14 +360,22 @@ def main():
 
 
 def measure(args):
-    for kind in args.fixture or ("article", "thesis", "figures"):
+    fixtures = list(args.fixture or [])
+    if args.patras:
+        fixtures.append("patras")
+    failed = []
+    for kind in fixtures or ("article", "thesis", "figures"):
+        measure_frame = kind == "patras" or args.verified_frame_limit_ms is not None
         runs = []
         for _ in range(args.opens):
             with tempfile.TemporaryDirectory(prefix="scrip-benchmark-") as directory:
                 runs.append(run(args.scrip.resolve(), Path(directory), kind, args.edits,
-                                args.chapter_dwell_ms))
+                                args.chapter_dwell_ms, args.patras, measure_frame))
         edits = [edit for run_result in runs for edit in run_result["edits"]]
         reported = [edit["checkpoint"] for edit in edits if edit["checkpoint"] is not None]
+        frames = [edit["verified_frame_ms"] for edit in edits if measure_frame]
+        if args.verified_frame_limit_ms is not None and max(frames) >= args.verified_frame_limit_ms:
+            failed.append(f"{kind} reached {max(frames):.1f} ms")
         print(json.dumps({
             "fixture": kind,
             "cold_painted_ms": summary([r["first_painted_ms"] for r in runs]),
@@ -333,11 +384,15 @@ def measure(args):
             "checkpoint_hit_painted_ms": summary([e["painted_ms"] for e in edits if e["checkpoint"]]),
             "warm_painted_ms": summary([e["painted_ms"] for e in edits]),
             "warm_verified_ms": summary([e["verified_ms"] for e in edits]),
+            "warm_verified_frame_ms": summary(frames),
             "chapter_drafts": sum(e["chapter_draft"] for e in edits),
             "checkpoint_hits": sum(reported) if reported else None,
             "checkpoint_observations": len(reported),
             "runs": runs,
         }), file=args.output, flush=True)
+    if failed:
+        raise SystemExit(f"Verified frame target below {args.verified_frame_limit_ms} ms missed: "
+                         + "; ".join(failed))
 
 
 if __name__ == "__main__":

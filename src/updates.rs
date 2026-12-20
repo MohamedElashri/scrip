@@ -1,45 +1,18 @@
-use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub use semver::Version;
 use serde::Deserialize;
 
 const RELEASE_API: &str = "https://api.github.com/repos/MohamedElashri/scrip/releases/latest";
 pub const RELEASES: &str = "https://github.com/MohamedElashri/scrip/releases/latest";
 const INSTALLER: &str = "share/scrip/install.sh";
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Version(u64, u64, u64);
-
-impl Version {
-    pub fn running() -> Self {
-        Self::parse(env!("CARGO_PKG_VERSION")).expect("Scrip version is MAJOR.MINOR.PATCH")
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        let mut parts = value.split('.');
-        let mut number = || {
-            let part = parts.next()?;
-            if part.bytes().all(|byte| byte.is_ascii_digit())
-                && (part.len() == 1 || !part.starts_with('0'))
-            {
-                part.parse().ok()
-            } else {
-                None
-            }
-        };
-        let version = Self(number()?, number()?, number()?);
-        parts.next().is_none().then_some(version)
-    }
-}
-
-impl fmt::Display for Version {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}.{}.{}", self.0, self.1, self.2)
-    }
+pub fn running_version() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version is valid SemVer")
 }
 
 #[derive(Deserialize)]
@@ -56,7 +29,7 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-fn available_release(json: &[u8], current: Version) -> Result<Option<Version>, String> {
+fn available_release(json: &[u8], current: &Version) -> Result<Option<Version>, String> {
     let release: Release = serde_json::from_slice(json)
         .map_err(|_| "GitHub returned unreadable release information.")?;
     if release.draft || release.prerelease {
@@ -65,9 +38,10 @@ fn available_release(json: &[u8], current: Version) -> Result<Option<Version>, S
     let version = release
         .tag_name
         .strip_prefix('v')
-        .and_then(Version::parse)
+        .and_then(|tag| Version::parse(tag).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
         .ok_or("The latest Scrip release has an unsupported version number.")?;
-    if version <= current {
+    if &version <= current {
         return Ok(None);
     }
     for name in ["scrip-linux-x86_64.tar.gz", "SHA256SUMS"] {
@@ -114,7 +88,7 @@ pub fn check() -> Result<Option<Version>, String> {
             &output.stderr,
         ));
     }
-    available_release(&output.stdout, Version::running())
+    available_release(&output.stdout, &running_version())
 }
 
 #[derive(Clone)]
@@ -155,7 +129,7 @@ impl Installation {
         let installer = release.join(INSTALLER);
         if executable != release.join("bin/scrip")
             || release.parent()? != releases
-            || release_version(release)? != Version::running()
+            || release_version(release)? != running_version()
             || !installer.is_file()
         {
             return None;
@@ -169,7 +143,7 @@ impl Installation {
         installations.find(|installed| {
             installed
                 .installed_version()
-                .is_some_and(|version| version >= Version::running())
+                .is_some_and(|version| version >= running_version())
         })
     }
 
@@ -221,7 +195,7 @@ impl Installation {
 }
 
 fn release_version(release: &Path) -> Option<Version> {
-    Version::parse(release.file_name()?.to_str()?.strip_prefix("scrip-")?)
+    Version::parse(release.file_name()?.to_str()?.strip_prefix("scrip-")?).ok()
 }
 
 fn executable(path: &Path) -> bool {
@@ -288,13 +262,13 @@ mod tests {
             })
             .to_string()
         };
-        let current = Version(0, 1, 9);
+        let current = Version::new(0, 1, 9);
         let check = |tag, prerelease, checksum| {
-            available_release(release(tag, prerelease, checksum).as_bytes(), current)
+            available_release(release(tag, prerelease, checksum).as_bytes(), &current)
         };
         assert_eq!(
             check("v0.1.10", false, "uploaded"),
-            Ok(Some(Version(0, 1, 10)))
+            Ok(Some(Version::new(0, 1, 10)))
         );
         assert_eq!(check("v0.1.9", false, "uploaded"), Ok(None));
         assert_eq!(check("v0.1.8", false, "uploaded"), Ok(None));
@@ -302,7 +276,19 @@ mod tests {
         assert!(check("v0.1.10", true, "uploaded").is_err());
         assert!(check("v0.01.10", false, "uploaded").is_err());
         assert!(check("v0.1.10/../../bad", false, "uploaded").is_err());
-        assert!(available_release(b"{}", current).is_err());
+        assert!(check("v0.1.10-beta.1", false, "uploaded").is_err());
+        assert!(check("v0.1.10+debug", false, "uploaded").is_err());
+        assert!(available_release(b"{}", &current).is_err());
+
+        let beta = Version::parse("0.1.10-beta.1").unwrap();
+        assert_eq!(
+            release_version(Path::new("scrip-0.1.10-beta.1")),
+            Some(beta.clone())
+        );
+        assert_eq!(
+            available_release(release("v0.1.10", false, "uploaded").as_bytes(), &beta),
+            Ok(Some(Version::new(0, 1, 10)))
+        );
     }
 
     #[test]
@@ -310,8 +296,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         let store = data.join("hlatex/releases");
-        let current = Version::running();
-        let newer = Version(current.0 + 1, 0, 0);
+        let current = running_version();
+        let newer = Version::new(current.major + 1, 0, 0);
         let release = store.join(format!("scrip-{current}"));
         let next = store.join(format!("scrip-{newer}"));
         let bin = temp.path().join("custom bin");
@@ -336,16 +322,16 @@ mod tests {
         )
         .unwrap();
         let installation = Installation::locate(&data, &binary, [launcher.clone()]).unwrap();
-        assert_eq!(installation.installed_version(), Some(current));
-        assert_eq!(installation.install(newer), Ok(newer));
-        assert_eq!(installation.install(current), Ok(newer));
+        assert_eq!(installation.installed_version(), Some(current.clone()));
+        assert_eq!(installation.install(newer.clone()), Ok(newer.clone()));
+        assert_eq!(installation.install(current), Ok(newer.clone()));
         fs::write(
             &installer,
             "echo 'Checksum verification failed.' >&2\nexit 1\n",
         )
         .unwrap();
-        let later = Version(newer.0, 0, 1);
-        let error = installation.install(later).unwrap_err();
+        let later = Version::new(newer.major, 0, 1);
+        let error = installation.install(later.clone()).unwrap_err();
         assert!(error.ends_with("Checksum verification failed."));
         assert_eq!(installation.installed_version(), Some(newer));
         fs::remove_file(launcher).unwrap();

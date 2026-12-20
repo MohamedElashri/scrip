@@ -44,6 +44,9 @@ use crate::settings::Settings;
 use crate::theme::{self, Theme};
 use workspace_navigation::Navigation;
 
+const TYPING_MIN_GAP: Duration = Duration::from_millis(25);
+const TYPING_QUIET: Duration = Duration::from_millis(220);
+
 struct Document {
     buffer: sourceview::Buffer,
     etag: Option<glib::GString>,
@@ -77,8 +80,10 @@ enum EngineMessage {
         PreviewScope,
         Sha256Digest,
         PreviewPage,
+        Result<gdk::Texture, glib::Error>,
         bool,
         Option<DraftIdentity>,
+        Option<Instant>,
     ),
     LocalDraft(u64, LocalDraft, Option<DraftIdentity>),
     SavedPage(u64, Vec<u8>, oneshot::Sender<()>),
@@ -105,6 +110,32 @@ enum CheckpointStatus {
     Ready,
     Used,
     Fast,
+}
+
+#[derive(Clone, Copy)]
+enum PreviewTrigger {
+    BufferEdit,
+    Refresh { focused: bool, prewarm: bool },
+}
+
+#[derive(Clone, Copy)]
+struct PreviewEdit {
+    at: Instant,
+    burst: bool,
+    cold_typing: bool,
+    buffer_edit: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalPreview {
+    Missing,
+    Draft,
+    Resident,
+}
+
+struct PreviewTimer {
+    source: glib::SourceId,
+    buffer_edit: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,8 +259,12 @@ pub struct Editor {
     checkpoint: Cell<CheckpointStatus>,
     trace_previews: bool,
     pending_paint: Cell<Option<Instant>>,
+    pending_source_paint: Cell<Option<Instant>>,
+    pending_draft_paint: Cell<Option<Instant>>,
+    pending_verified_edit: Cell<Option<Instant>>,
     recent_drafts: RefCell<VecDeque<RecentDraft>>,
-    debounce: RefCell<Option<glib::SourceId>>,
+    debounce: RefCell<Option<PreviewTimer>>,
+    preview_edit: Cell<Option<PreviewEdit>>,
     recovery_timer: RefCell<Option<glib::SourceId>>,
     recovery: RefCell<Option<Arc<Recovery>>>,
     preview_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
@@ -536,11 +571,15 @@ impl Editor {
             resume_pdf: Cell::new(None),
             preview_outdated: Cell::new(false),
             debounce: RefCell::default(),
+            preview_edit: Cell::new(None),
             recovery_timer: RefCell::default(),
             recovery: RefCell::default(),
             checkpoint: Cell::new(CheckpointStatus::Cold),
             trace_previews: std::env::var_os("SCRIP_TRACE_PREVIEWS").is_some(),
             pending_paint: Cell::new(None),
+            pending_source_paint: Cell::new(None),
+            pending_draft_paint: Cell::new(None),
+            pending_verified_edit: Cell::new(None),
             recent_drafts: RefCell::default(),
             preview_task: RefCell::default(),
             prewarm_task: RefCell::default(),
@@ -866,10 +905,19 @@ impl Editor {
                 if let Some(clock) = window.frame_clock() {
                     let weak = weak.clone();
                     clock.connect_after_paint(move |_| {
-                        if let Some(editor) = weak.upgrade()
-                            && let Some(started) = editor.pending_paint.take()
-                        {
-                            trace_interval(true, "gtk.paint", started);
+                        if let Some(editor) = weak.upgrade() {
+                            if let Some(started) = editor.pending_paint.take() {
+                                trace_interval(true, "gtk.paint", started);
+                            }
+                            if let Some(edited) = editor.pending_source_paint.take() {
+                                trace_interval(true, "gtk.source_edit_paint", edited);
+                            }
+                            if let Some(edited) = editor.pending_draft_paint.take() {
+                                trace_interval(true, "gtk.draft_edit_paint", edited);
+                            }
+                            if let Some(edited) = editor.pending_verified_edit.take() {
+                                trace_interval(true, "gtk.verified_edit_paint", edited);
+                            }
                         }
                     });
                 }
@@ -1179,10 +1227,7 @@ impl Editor {
         if persist_options && settings_error.is_none() {
             let _ = options.save(&project.directory);
         }
-        if self.live.is_active()
-            && self.project_build_error.borrow().is_none()
-            && !first_preview::directory().is_dir()
-        {
+        if self.live.is_active() && self.project_build_error.borrow().is_none() {
             connection.start();
         }
         if let Some(timer) = self.recovery_timer.borrow_mut().take() {
@@ -1215,7 +1260,7 @@ impl Editor {
         self.remember_position();
         self.start_project_index(project, files);
         if self.live.is_active() {
-            self.queue_preview(false, Duration::ZERO);
+            self.queue_preview_with_prewarm(false, Duration::ZERO, true);
         } else {
             self.status
                 .set_text("Live preview paused · Build when ready");
@@ -1335,8 +1380,13 @@ impl Editor {
         document.buffer.connect_changed({
             let weak = Rc::downgrade(self);
             let path = path.to_owned();
-            move |_| {
+            move |buffer| {
                 if let Some(editor) = weak.upgrade() {
+                    if editor.trace_previews
+                        && buffer.upcast_ref::<gtk::TextBuffer>() == &editor.source.buffer()
+                    {
+                        editor.pending_source_paint.set(Some(Instant::now()));
+                    }
                     editor.queue_index_update(&path);
                     if editor.batch_edit.get() {
                         return;
@@ -1352,11 +1402,19 @@ impl Editor {
                         {
                             0
                         }
-                        CheckpointStatus::Cold => 220,
+                        CheckpointStatus::Cold
+                            if editor.active_connection().can_prepare_resident_preview() =>
+                        {
+                            50
+                        }
+                        CheckpointStatus::Cold => 100,
                         CheckpointStatus::Ready | CheckpointStatus::Used => 10,
                         CheckpointStatus::Fast => 0,
                     };
-                    editor.source_preview_changed(Duration::from_millis(debounce));
+                    editor.schedule_source_preview(
+                        Duration::from_millis(debounce),
+                        PreviewTrigger::BufferEdit,
+                    );
                 }
             }
         });
@@ -1804,13 +1862,35 @@ impl Editor {
     }
 
     pub(super) fn source_preview_changed(self: &Rc<Self>, delay: Duration) {
+        self.schedule_source_preview(
+            delay,
+            PreviewTrigger::Refresh {
+                focused: true,
+                prewarm: false,
+            },
+        );
+    }
+
+    fn schedule_source_preview(self: &Rc<Self>, delay: Duration, trigger: PreviewTrigger) {
         self.preview_outdated.set(true);
         if self.manual_build.get().is_some() {
             self.manual_build.set(Some(ManualBuild::NewerEdits));
             self.status
                 .set_text("Building PDF… · Newer edits are pending");
         } else if self.live.is_active() {
-            self.queue_preview(true, delay);
+            // GTK can emit a change per character for one input operation.
+            let minimum = if delay.is_zero()
+                && matches!(trigger, PreviewTrigger::BufferEdit)
+                && self
+                    .preview_edit
+                    .get()
+                    .is_none_or(|edit| edit.at.elapsed() >= TYPING_MIN_GAP)
+            {
+                4
+            } else {
+                12
+            };
+            self.queue_preview_trigger(delay.max(Duration::from_millis(minimum)), trigger);
         } else {
             if self.pager.get().is_some_and(|pager| pager.draft) {
                 self.cancel_preview_run();
@@ -1854,7 +1934,7 @@ impl Editor {
         self.refresh
             .set_tooltip_text(Some("Cancel the build (Ctrl+Enter)"));
         self.schedule_strip();
-        self.start_preview(generation, true, self.live.is_active(), true);
+        self.start_preview(generation, true, self.live.is_active(), true, false);
     }
 
     fn finish_manual_build(&self) -> Option<ManualBuild> {
@@ -1879,11 +1959,13 @@ impl Editor {
     fn cancel_preview_run(&self) -> u64 {
         self.cancel_prewarm();
         if let Some(timer) = self.debounce.borrow_mut().take() {
-            timer.remove();
+            timer.source.remove();
         }
         if let Some(task) = self.preview_task.borrow_mut().take() {
             task.abort();
         }
+        self.pending_verified_edit.set(None);
+        self.pending_draft_paint.set(None);
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.strip.cancel();
@@ -1919,20 +2001,90 @@ impl Editor {
     }
 
     fn queue_preview_with_prewarm(self: &Rc<Self>, focused: bool, delay: Duration, prewarm: bool) {
+        self.queue_preview_trigger(delay, PreviewTrigger::Refresh { focused, prewarm });
+    }
+
+    fn queue_preview_trigger(self: &Rc<Self>, delay: Duration, trigger: PreviewTrigger) {
         if self.manual_build.get().is_some() {
             return;
         }
-        let Some(generation) = self.prepare_preview("Updating preview…", false) else {
-            return;
+        let (focused, prewarm) = match trigger {
+            PreviewTrigger::BufferEdit => (true, false),
+            PreviewTrigger::Refresh { focused, prewarm } => (focused, prewarm),
+        };
+        let cold_hosted =
+            focused && !prewarm && self.checkpoint.get() == CheckpointStatus::Cold && {
+                let connection = self.active_connection();
+                connection.is_hosted() && !connection.can_prepare_resident_preview()
+            };
+        let buffer_edit = matches!(trigger, PreviewTrigger::BufferEdit);
+        let cold_typing = cold_hosted && buffer_edit;
+        let edit_burst = if focused && !prewarm {
+            let now = Instant::now();
+            let burst = self.preview_edit.get().is_some_and(|previous| {
+                if cold_typing && !previous.cold_typing {
+                    return false;
+                }
+                let elapsed = now.duration_since(previous.at);
+                if elapsed < TYPING_MIN_GAP {
+                    previous.burst
+                } else {
+                    elapsed < TYPING_QUIET
+                }
+            });
+            self.preview_edit.set(Some(PreviewEdit {
+                at: now,
+                burst,
+                cold_typing,
+                buffer_edit,
+            }));
+            burst
+        } else {
+            self.preview_edit.set(None);
+            false
+        };
+        // Without a resident draft, cold typing starts a full preview build.
+        // Keep only the latest edit pending until the current burst settles.
+        let delay = if cold_typing && edit_burst {
+            delay.max(TYPING_QUIET)
+        } else if cold_hosted && !edit_burst && self.verified_source.get().is_some() {
+            delay.min(Duration::from_millis(30))
+        } else {
+            delay
+        };
+        let pending = {
+            let mut debounce = self.debounce.borrow_mut();
+            if buffer_edit && debounce.as_ref().is_some_and(|timer| timer.buffer_edit) {
+                debounce.take()
+            } else {
+                None
+            }
+        };
+        let generation = if let Some(timer) = pending {
+            // Its first edit invalidated the previous preview. No capture has started yet.
+            timer.source.remove();
+            self.generation.get()
+        } else {
+            let Some(generation) = self.prepare_preview("Updating preview…", false) else {
+                return;
+            };
+            generation
         };
         let weak = Rc::downgrade(self);
+        let queued = self.trace_previews.then(Instant::now);
         let timer = glib::timeout_add_local_once(delay, move || {
             if let Some(editor) = weak.upgrade() {
+                if let Some(queued) = queued {
+                    trace_interval(true, "preview.dispatch", queued);
+                }
                 editor.debounce.borrow_mut().take();
-                editor.start_preview(generation, focused, prewarm, false);
+                editor.start_preview(generation, focused, prewarm, false, edit_burst);
             }
         });
-        *self.debounce.borrow_mut() = Some(timer);
+        *self.debounce.borrow_mut() = Some(PreviewTimer {
+            source: timer,
+            buffer_edit,
+        });
     }
 
     fn prepare_preview(&self, status: &str, manual: bool) -> Option<u64> {
@@ -1956,33 +2108,45 @@ impl Editor {
         Some(generation)
     }
 
-    fn start_preview(&self, generation: u64, focused: bool, prewarm: bool, manual: bool) {
+    fn start_preview(
+        &self,
+        generation: u64,
+        focused: bool,
+        prewarm: bool,
+        manual: bool,
+        edit_burst: bool,
+    ) {
         let workspace = self.workspace.borrow();
         let Some(project) = workspace.project.clone() else {
             return;
         };
-        let focus = workspace
+        let source_anchor = workspace
             .active
             .as_ref()
-            .filter(|path| focused && path.ends_with(".tex"))
-            .and_then(|path| {
+            .filter(|path| path.ends_with(".tex"))
+            .map(|path| {
                 let buffer = &workspace.documents[path].buffer;
                 let at = buffer.iter_at_mark(&buffer.get_insert());
-                if path == &project.root && at.line() == 0 {
-                    return None;
-                }
-                Some(Anchor {
+                Anchor {
                     path: path.clone(),
                     line: (at.line() + 1) as u32,
                     column: (at.line_offset() + 1) as u32,
-                })
+                }
             });
+        let focus = source_anchor
+            .as_ref()
+            .filter(|anchor| focused && (anchor.path != project.root || anchor.line != 1))
+            .cloned();
+        let copying = self.trace_previews.then(Instant::now);
         let buffers: Vec<_> = workspace
             .documents
             .iter()
             .filter(|(_, doc)| doc.buffer.is_modified())
             .map(|(path, doc)| (path.clone(), source_text(&doc.buffer).as_bytes().to_vec()))
             .collect();
+        if let Some(copying) = copying {
+            trace_interval(true, "gtk.preview_buffers", copying);
+        }
         let cache =
             (!manual && buffers.is_empty() && focus.is_none()).then(first_preview::directory);
         let show_saved = self.picture.paintable().is_none();
@@ -1993,10 +2157,24 @@ impl Editor {
             .map(|saved| saved.identity.clone())
             .collect();
         let connection = self.active_connection();
+        let checkpoint = self.checkpoint.get();
+        let parallel_edit = !manual
+            && !edit_burst
+            && focus.is_some()
+            && connection.is_hosted()
+            && checkpoint != CheckpointStatus::Cold;
+        let retry_resident = checkpoint == CheckpointStatus::Cold
+            && focus.is_some()
+            && connection.can_prepare_resident_preview();
         let events = self.events.clone();
         let trace = self.trace_previews;
         let current_scope = self.preview_scope.get();
         let verified_source = self.verified_source.get();
+        let verify_after = self
+            .preview_edit
+            .get()
+            .filter(|edit| edit.buffer_edit)
+            .map(|edit| edit.at + TYPING_QUIET);
         *self.preview_task.borrow_mut() = Some(self.runtime.spawn(async move {
             let result = async {
                 let capture = Instant::now();
@@ -2063,7 +2241,29 @@ impl Editor {
                 } else {
                     false
                 };
-                let update = |page: PreviewPage, ready| {
+                // On smaller hosts, give the first page the CPU before
+                // starting a separate resident renderer.
+                let can_warm_before_paint = !focused
+                    && std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() >= 4);
+                let early_warmup = if prewarm
+                    && !manual
+                    && (!show_saved || already_saved || can_warm_before_paint)
+                    && connection.can_prepare_resident_preview()
+                    && let Some(anchor) = &source_anchor
+                {
+                    events
+                        .send(EngineMessage::Prewarm(
+                            generation,
+                            project_scope.to_string(),
+                            snapshot.clone(),
+                            anchor.clone(),
+                        ))
+                        .is_ok()
+                } else {
+                    false
+                };
+                let mut last_texture: Option<(glib::Bytes, gdk::Texture)> = None;
+                let mut update = |mut page: PreviewPage, ready| {
                     if let Some(directory) = &cache
                         && page.quality == "verified"
                         && page.physical_page == Some(1)
@@ -2075,39 +2275,101 @@ impl Editor {
                             let _ = first_preview::save(&directory, &snapshot, &png);
                         });
                     }
+                    let png = glib::Bytes::from_owned(std::mem::take(&mut page.png));
+                    let texture = if let Some((previous, texture)) = &last_texture
+                        && previous.as_ref() == png.as_ref()
+                    {
+                        Ok(texture.clone())
+                    } else {
+                        let decoding = trace.then(Instant::now);
+                        // GdkTexture loading from bytes is thread-safe. Keep widget updates on GTK.
+                        let decoded =
+                            tokio::task::block_in_place(|| gdk::Texture::from_bytes(&png));
+                        if let Some(decoding) = decoding {
+                            trace_interval(true, "preview.texture_decode", decoding);
+                        }
+                        if let Ok(texture) = &decoded {
+                            last_texture = Some((png, texture.clone()));
+                        }
+                        decoded
+                    };
                     let identity = page.checkpoint.then(|| draft.clone()).flatten();
                     let _ = events.send(EngineMessage::Page(
                         generation,
                         scope,
                         captured_snapshot,
                         page,
+                        texture,
                         ready,
                         identity,
+                        trace.then(Instant::now),
                     ));
                 };
+                let parallel_title = snapshot
+                    .file(&snapshot.manifest().root)
+                    .and_then(|root| std::str::from_utf8(root).ok())
+                    .is_some_and(|root| root.lines().any(|line| line.trim() == "\\frontmatter"));
                 let local = async {
-                    if manual || already_saved || restored {
-                        return false;
+                    if restored {
+                        return LocalPreview::Resident;
+                    }
+                    if manual || already_saved {
+                        return LocalPreview::Missing;
                     }
                     let started = Instant::now();
-                    let page = connection
+                    let mut page = connection
                         .local_draft(&project_scope, &snapshot, focus.as_ref())
                         .await;
+                    if page.is_none() && retry_resident {
+                        // Give a worker that is about to finish warming one
+                        // more chance before starting a full verification.
+                        tokio::time::sleep_until((started + Duration::from_millis(50)).into())
+                            .await;
+                        page = connection
+                            .local_draft(&project_scope, &snapshot, focus.as_ref())
+                            .await;
+                    }
                     trace_interval(trace, "preview.local_draft", started);
                     if let Some(Ok(page)) = page {
-                        let checkpoint = page.frame.checkpoint;
+                        let resident = page.frame.checkpoint;
                         let _ =
                             events.send(EngineMessage::LocalDraft(generation, page, draft.clone()));
-                        if checkpoint {
-                            // A newer keystroke cancels this task before full verification starts.
-                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        if prewarm
+                            && !early_warmup
+                            && !focused
+                            && connection.is_hosted()
+                            && let Some(focus) = &source_anchor
+                        {
+                            let _ = events.send(EngineMessage::Prewarm(
+                                generation,
+                                project_scope.to_string(),
+                                snapshot.clone(),
+                                focus.clone(),
+                            ));
                         }
-                        true
+                        if resident {
+                            trace_interval(trace, "preview.resident_hit", started);
+                            LocalPreview::Resident
+                        } else {
+                            LocalPreview::Draft
+                        }
                     } else {
-                        false
+                        if focus.is_some() && connection.can_prepare_resident_preview() {
+                            trace_interval(trace, "preview.resident_miss", started);
+                        }
+                        LocalPreview::Missing
                     }
                 };
-                let watch = async |verify_only| {
+                let settle = |draft| async move {
+                    if draft == LocalPreview::Resident
+                        && let Some(deadline) = verify_after
+                    {
+                        let settling = Instant::now();
+                        tokio::time::sleep_until(deadline.into()).await;
+                        trace_interval(trace, "preview.verify_settle", settling);
+                    }
+                };
+                let mut watch = async |verify_only| {
                     let socket = connection.ready().await.map_err(connection_error)?;
                     let mut retries = 0;
                     loop {
@@ -2117,7 +2379,7 @@ impl Editor {
                                 &project_scope,
                                 &snapshot,
                                 focus.as_ref(),
-                                update,
+                                &mut update,
                             )
                             .await
                         } else {
@@ -2127,7 +2389,7 @@ impl Editor {
                                 &snapshot,
                                 focus.as_ref(),
                                 true,
-                                update,
+                                &mut update,
                             )
                             .await
                         };
@@ -2142,33 +2404,43 @@ impl Editor {
                         tokio::time::sleep(Duration::from_millis(100 * retries)).await;
                     }
                 };
-                let parallel_title = snapshot
-                    .file(&snapshot.manifest().root)
-                    .and_then(|root| std::str::from_utf8(root).ok())
-                    .is_some_and(|root| root.lines().any(|line| line.trim() == "\\frontmatter"));
-                let result = if !manual
+                let parallel_open = parallel_title
+                    || (snapshot.manifest().source_bytes >= 64 * 1024 * 1024
+                        && connection.can_prepare_resident_preview());
+                let result = if parallel_edit {
+                    // Give the resident worker the first chance at the edit.
+                    // A slow or unavailable draft must not hold up verification.
+                    let mut local = std::pin::pin!(local);
+                    match tokio::time::timeout(Duration::from_millis(32), &mut local).await {
+                        Ok(draft) => {
+                            settle(draft).await;
+                            watch(draft != LocalPreview::Missing).await
+                        }
+                        Err(_) => tokio::join!(local, watch(true)).1,
+                    }
+                } else if !manual
                     && !focused
                     && show_saved
                     && !already_saved
                     && connection.is_hosted()
-                    && parallel_title
+                    && parallel_open
                 {
-                    // The title preview and the first full XeLaTeX pass do separate work.
+                    // Admit the snapshot while the first page renders.
                     tokio::join!(local, watch(true)).1
                 } else {
-                    let local_shown = local.await;
+                    let draft = local.await;
+                    settle(draft).await;
                     watch(
                         manual
-                            || local_shown
-                            || (restored || already_saved) && connection.is_hosted(),
+                            || draft != LocalPreview::Missing
+                            || already_saved && connection.is_hosted(),
                     )
                     .await
                 };
                 if result.is_ok()
                     && prewarm
                     && connection.is_hosted()
-                    && let Some(focus) = focus
-                    && focus.path != project.root
+                    && let Some(focus) = source_anchor
                 {
                     let _ = events.send(EngineMessage::Prewarm(
                         generation,
@@ -2386,6 +2658,10 @@ impl Editor {
                         Ok(())
                     }
                 };
+                if shown.is_ok() && page.checkpoint && self.trace_previews {
+                    self.pending_draft_paint
+                        .set(self.preview_edit.get().map(|edit| edit.at));
+                }
                 match shown {
                     Ok(()) if page.chapter => {
                         self.trace_preview(generation, scope, "provisional", page.checkpoint);
@@ -2400,6 +2676,9 @@ impl Editor {
                         }
                     }
                     Ok(()) => {
+                        if fast {
+                            self.checkpoint.set(CheckpointStatus::Fast);
+                        }
                         self.trace_preview(generation, scope, "provisional", page.checkpoint);
                         self.preview_quality.set_text("Draft");
                         if title_page {
@@ -2413,14 +2692,23 @@ impl Editor {
                     Err(error) => self.report(format!("Could not display preview. {error}"), None),
                 }
             }
-            EngineMessage::Page(generation, scope, captured_snapshot, page, ready, identity)
-                if generation == self.generation.get() =>
-            {
+            EngineMessage::Page(
+                generation,
+                scope,
+                captured_snapshot,
+                page,
+                texture,
+                ready,
+                identity,
+                queued,
+            ) if generation == self.generation.get() => {
+                if let Some(queued) = queued {
+                    trace_interval(true, "gtk.page_queue", queued);
+                }
                 if page.scope == "document_draft" {
                     if self.pager.get().is_none()
                         && let (Some(index), Some(count)) = (page.physical_page, page.page_count)
-                        && let Ok(texture) =
-                            gdk::Texture::from_bytes(&glib::Bytes::from_owned(page.png))
+                        && let Ok(texture) = texture
                     {
                         let requested = self
                             .resume_pdf
@@ -2465,8 +2753,21 @@ impl Editor {
                     .then(|| self.finish_manual_build())
                     .flatten();
                 let newer_edits = manual == Some(ManualBuild::NewerEdits);
-                match self.show_page(glib::Bytes::from_owned(page.png)) {
-                    Ok(()) => {
+                match texture {
+                    Ok(texture) => {
+                        let showing = self.trace_previews.then(Instant::now);
+                        self.present_texture(&texture);
+                        if let Some(showing) = showing {
+                            trace_interval(true, "gtk.present_page", showing);
+                        }
+                        if self.trace_previews
+                            && page.quality == "verified"
+                            && self.preview_outdated.get()
+                            && manual.is_none()
+                        {
+                            self.pending_verified_edit
+                                .set(self.preview_edit.get().map(|edit| edit.at));
+                        }
                         self.preview_quality
                             .set_text(if page.quality == "verified" {
                                 "Verified"
@@ -2783,6 +3084,9 @@ impl Editor {
             .and_downcast::<Page>()
             .is_some_and(|page| page.update(texture))
         {
+            if self.trace_previews {
+                self.pending_paint.set(Some(Instant::now()));
+            }
             return;
         }
         self.present_paintable(Page::new(texture).upcast_ref());
@@ -3222,7 +3526,7 @@ impl Drop for Editor {
             timer.remove();
         }
         if let Some(timer) = self.debounce.get_mut().take() {
-            timer.remove();
+            timer.source.remove();
         }
         if let Some(timer) = self.spell_timer.get_mut().take() {
             timer.remove();

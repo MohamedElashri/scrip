@@ -1,11 +1,11 @@
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::gio;
 use hlatex::model::Sha256Digest;
 
-use super::{Document, Editor, Project, source_text};
+use super::{Document, Editor, Project, source_text, trace_interval};
 use crate::project_search::{self, Inputs, Plan};
 
 impl Editor {
@@ -546,7 +546,11 @@ impl Editor {
                         };
                         match result {
                             Ok(Ok(ranges)) => {
-                                crate::spelling::mark(&editor.source.buffer(), &ranges)
+                                let started = editor.trace_previews.then(Instant::now);
+                                crate::spelling::mark(&editor.source.buffer(), &ranges);
+                                if let Some(started) = started {
+                                    trace_interval(true, "gtk.spelling_marks", started);
+                                }
                             }
                             Ok(Err(message)) => editor.status.set_tooltip_text(Some(&message)),
                             Err(_) => {}

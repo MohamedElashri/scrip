@@ -20,6 +20,8 @@ scrip paper/main.tex
 
 The rootless installer downloads the [latest release][releases], hlatex, and its pinned XeLaTeX runtime.
 
+Large projects and documents that need bibliography or reference passes can take several seconds to update the preview.
+
 Use **About Scrip → Check for Updates** to look for a new release. Copies installed with the rootless installer can use **Install and Restart** to update in place.
 
 <details>

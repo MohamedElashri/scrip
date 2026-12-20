@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 use hlatex::model::Location;
 use rustix::fs::{Mode, OFlags, open, openat};
 
-const MAX_FILE: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_SCAN: usize = 32 * 1024 * 1024;
 const MAX_TITLE: usize = 200;
 
@@ -72,6 +72,11 @@ impl Index {
                 self.files.insert(path, file);
             }
         }
+    }
+
+    pub(crate) fn merge_updates(&mut self, parsed: Self, mut current: impl FnMut(&str) -> bool) {
+        self.files
+            .extend(parsed.files.into_iter().filter(|(path, _)| current(path)));
     }
 
     pub fn symbols(&self) -> impl Iterator<Item = &Symbol> {

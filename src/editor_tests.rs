@@ -38,6 +38,88 @@ fn preview(editor: &Editor) -> glib::Bytes {
         .save_to_png_bytes()
 }
 
+fn check_spelling_updates() {
+    let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
+    buffer.set_text("abcdefghijklmnopqrstuvwxyz");
+    let paints = std::rc::Rc::new(std::cell::Cell::new(0));
+    buffer.connect_apply_tag({
+        let paints = paints.clone();
+        move |_, _, _, _| paints.set(paints.get() + 1)
+    });
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    buffer.connect_remove_tag({
+        let changes = changes.clone();
+        move |_, _, _, _| changes.set(changes.get() + 1)
+    });
+
+    crate::spelling::mark(&buffer, &[2..4, 8..10, 20..26]);
+    assert_eq!(paints.get(), 3);
+    buffer.insert(&mut buffer.start_iter(), "x");
+    crate::spelling::mark(&buffer, &[3..5, 9..11, 21..27]);
+    assert_eq!((paints.get(), changes.get()), (3, 0));
+    crate::spelling::mark(&buffer, &[3..5, 11..13, 21..27]);
+    assert_eq!((paints.get(), changes.get()), (4, 1));
+    let tag = buffer.tag_table().lookup(crate::spelling::TAG).unwrap();
+    assert!(!buffer.iter_at_offset(9).has_tag(&tag));
+    assert!(buffer.iter_at_offset(12).has_tag(&tag));
+    assert!(buffer.iter_at_offset(26).has_tag(&tag));
+    crate::spelling::mark(&buffer, &[]);
+    assert_eq!((paints.get(), changes.get()), (4, 2));
+    assert!(!buffer.iter_at_offset(26).has_tag(&tag));
+}
+
+fn check_theme_updates(editor: &std::rc::Rc<Editor>) {
+    use crate::theme::Theme;
+    use sourceview::prelude::BufferExt;
+
+    let original = editor.settings.borrow().theme;
+    let styles = adw::StyleManager::default();
+    let select = |theme: Theme| {
+        editor
+            .theme_action
+            .activate(Some(&theme.name().to_variant()))
+    };
+    select(Theme::System);
+    let system_dark = styles.is_dark();
+    if std::env::var("ADW_DEBUG_COLOR_SCHEME").as_deref() == Ok("prefer-dark") {
+        assert!(system_dark);
+    }
+    assert_eq!(
+        gtk::Settings::default()
+            .unwrap()
+            .gtk_theme_name()
+            .as_deref(),
+        Some("Adwaita")
+    );
+    select(Theme::Dark);
+    assert!(styles.is_dark());
+    assert!(editor.window.has_css_class("dark"));
+    let background = || {
+        editor
+            .window
+            .style_context()
+            .lookup_color("window_bg_color")
+            .unwrap()
+    };
+    let dark = background();
+
+    select(Theme::Light);
+    assert!(!styles.is_dark());
+    assert!(editor.window.has_css_class("light"));
+    assert!(background().red() > dark.red());
+    assert_eq!(super::Settings::load().unwrap().theme, Theme::Light);
+    let buffer = editor
+        .source
+        .buffer()
+        .downcast::<sourceview::Buffer>()
+        .unwrap();
+    assert_eq!(buffer.style_scheme().unwrap().id(), "scrip-light");
+
+    select(Theme::System);
+    assert_eq!(styles.is_dark(), system_dark);
+    select(original);
+}
+
 #[test]
 #[ignore = "requires GTK, the pinned XeLaTeX runtime, and rootless gVisor"]
 fn edits_update_preview_and_errors_preserve_the_last_page() {
@@ -77,6 +159,10 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     ).unwrap();
 
     adw::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_gtk_theme_name(Some("Adwaita-dark"));
+    check_spelling_updates();
     let application = adw::Application::builder()
         .application_id("io.github.MohamedElashri.scrip.PreviewTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -105,6 +191,7 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     );
     editor.present();
     editor.open_project(&path);
+    check_theme_updates(&editor);
     let target = editor
         .navigation
         .recent_menu
@@ -220,7 +307,10 @@ fn edits_update_preview_and_errors_preserve_the_last_page() {
     assert_eq!(preview(&editor), initial);
     check_diagnostics(&editor);
 
+    buffer.set_text(&original.replace("Original page.", "Updating without saving."));
+    let pending_generation = editor.generation.get();
     buffer.set_text(&original.replace("Original page.", "Updated without saving."));
+    assert_eq!(editor.generation.get(), pending_generation);
     assert!(
         wait_for(|| verified() && preview(&editor) != initial),
         "{}",
@@ -754,6 +844,37 @@ fn check_navigation(editor: &std::rc::Rc<Editor>, root: &std::path::Path) {
         buffer.iter_at_mark(&buffer.get_insert()).line_offset(),
         column
     );
+    let original = super::source_text(&buffer);
+    let has_label = |label| {
+        editor
+            .navigation
+            .index
+            .borrow()
+            .symbols()
+            .any(|entry| entry.name == label)
+    };
+    buffer.set_text(&original.replace("sec:field", "sec:indexed"));
+    assert!(wait_for(
+        || has_label("sec:indexed") && !has_label("sec:field")
+    ));
+    buffer.set_text(&original.replace("sec:field", "sec:pending"));
+    editor.goto_definition();
+    assert!(has_label("sec:pending"));
+    buffer.set_text(&original);
+    assert!(wait_for(
+        || has_label("sec:field") && !has_label("sec:pending")
+    ));
+    let original_line = editor.navigation.outline.location(0).unwrap().line.unwrap();
+    buffer.set_text(&format!("\n{original}"));
+    assert!(wait_for(|| {
+        editor
+            .navigation
+            .outline
+            .location(0)
+            .and_then(|location| location.line)
+            == Some(original_line + 1)
+    }));
+    buffer.set_text(&original);
 }
 
 fn check_diagnostics(editor: &Editor) {

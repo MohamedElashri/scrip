@@ -45,6 +45,11 @@ impl Theme {
 }
 
 pub fn install() -> std::io::Result<tempfile::TempDir> {
+    // Let libadwaita control the color variant even on desktops whose GTK
+    // theme ships separate light and dark themes (such as ZorinBlue-Dark).
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_theme_name(Some("Adwaita"));
+    }
     let provider = gtk::CssProvider::new();
     provider.load_from_data(include_str!("style.css"));
     if let Some(display) = gdk::Display::default() {

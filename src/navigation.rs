@@ -345,6 +345,7 @@ fn score(query: &str, text: &str) -> Option<usize> {
 pub struct Outline {
     pub view: gtk::ListView,
     items: gio::ListStore,
+    entries: RefCell<Vec<Symbol>>,
 }
 
 impl Outline {
@@ -374,22 +375,48 @@ impl Outline {
         let view = gtk::ListView::new(Some(selection), Some(factory));
         view.set_single_click_activate(true);
         view.add_css_class("file-list");
-        Self { view, items }
+        Self {
+            view,
+            items,
+            entries: RefCell::default(),
+        }
     }
 
     pub fn populate(&self, entries: Vec<&Symbol>) {
-        let items: Vec<_> = entries
-            .into_iter()
-            .map(|entry| glib::BoxedAnyObject::new(entry.clone()))
+        let mut previous = self.entries.borrow_mut();
+        let same_row = |old: &Symbol, new: &Symbol| {
+            old.name == new.name && old.kind == new.kind && old.location.path == new.location.path
+        };
+        let prefix = previous
+            .iter()
+            .zip(&entries)
+            .take_while(|(old, new)| same_row(old, new))
+            .count();
+        let suffix = previous[prefix..]
+            .iter()
+            .rev()
+            .zip(entries[prefix..].iter().rev())
+            .take_while(|(old, new)| same_row(old, new))
+            .count();
+        let removed = previous.len() - prefix - suffix;
+        let added = &entries[prefix..entries.len() - suffix];
+        let items: Vec<_> = added
+            .iter()
+            .map(|entry| glib::BoxedAnyObject::new((*entry).clone()))
             .collect();
-        self.items.splice(0, self.items.n_items(), &items);
+
+        // Locations can move while the row text and tooltip stay the same.
+        *previous = entries.into_iter().cloned().collect();
+        drop(previous);
+        if removed != 0 || !items.is_empty() {
+            self.items.splice(prefix as u32, removed as u32, &items);
+        }
     }
 
     pub fn location(&self, index: u32) -> Option<Location> {
-        let entry = self
-            .items
-            .item(index)
-            .and_downcast::<glib::BoxedAnyObject>()?;
-        Some(entry.borrow::<Symbol>().location.clone())
+        self.entries
+            .borrow()
+            .get(index as usize)
+            .map(|entry| entry.location.clone())
     }
 }

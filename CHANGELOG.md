@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Allow beta installations to upgrade to a newer stable release.
+- Preserve unchanged spelling underlines when refreshing spelling results.
+- Coalesce sustained typing into one pending live preview when no resident draft is available.
+- Start isolated cold live previews sooner.
+- Give resident previews priority during typing and group closely spaced input.
+- Warm eligible resident previews sooner and verify resident drafts after typing pauses.
+- Parse edited sources in the background and refresh only changed outline rows.
+
 ## 0.1.2
 
 - Added update checks and **Install and Restart** in About for rootless installations.

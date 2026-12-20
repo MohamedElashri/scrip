@@ -70,8 +70,44 @@ pub fn mark(buffer: &gtk::TextBuffer, ranges: &[Range<i32>]) {
         buffer.tag_table().add(&tag);
         tag
     });
-    buffer.remove_tag(&tag, &buffer.start_iter(), &buffer.end_iter());
-    for range in ranges {
+    let mut existing = Vec::new();
+    let mut at = buffer.start_iter();
+    let mut start = at.has_tag(&tag).then_some(at.offset());
+    while at.forward_to_tag_toggle(Some(&tag)) {
+        let offset = at.offset();
+        if let Some(first) = start.take() {
+            if first < offset {
+                existing.push(first..offset);
+            }
+        } else {
+            start = Some(offset);
+        }
+    }
+    if let Some(first) = start
+        && first < at.offset()
+    {
+        existing.push(first..at.offset());
+    }
+    let contains = |ranges: &[Range<i32>], range: &Range<i32>| {
+        ranges
+            .binary_search_by_key(&(range.start, range.end), |item| (item.start, item.end))
+            .is_ok()
+    };
+    let removed = existing.iter().filter(|range| !contains(ranges, range));
+    if removed.clone().count() > existing.len() / 2 {
+        // A buffer or dictionary replacement can invalidate most of the tags.
+        buffer.remove_tag(&tag, &buffer.start_iter(), &buffer.end_iter());
+        existing.clear();
+    } else {
+        for range in removed {
+            buffer.remove_tag(
+                &tag,
+                &buffer.iter_at_offset(range.start),
+                &buffer.iter_at_offset(range.end),
+            );
+        }
+    }
+    for range in ranges.iter().filter(|range| !contains(&existing, range)) {
         buffer.apply_tag(
             &tag,
             &buffer.iter_at_offset(range.start),

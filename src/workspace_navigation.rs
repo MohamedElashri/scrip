@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -10,7 +10,9 @@ use hlatex::model::Location;
 use sourceview::prelude::ViewExt;
 
 use super::preview_tools::Problems;
-use super::{Editor, EngineMessage, PreviewScope, Project, ProjectFiles, source_text};
+use super::{
+    Editor, EngineMessage, PreviewScope, Project, ProjectFiles, source_text, trace_interval,
+};
 use crate::engine::indexable_path;
 use crate::navigation::{self, Choice, Destination, History, Outline, Recent, RecentPdf};
 use crate::project_index::Index;
@@ -25,7 +27,10 @@ pub(super) struct Navigation {
     history: RefCell<History>,
     serial: Cell<u64>,
     changed: RefCell<BTreeSet<String>>,
-    pending: RefCell<BTreeSet<String>>,
+    pending: RefCell<BTreeMap<String, u64>>,
+    index_edit: Cell<u64>,
+    index_epoch: Cell<u64>,
+    indexing: Cell<bool>,
     update: RefCell<Option<glib::SourceId>>,
     refresh: RefCell<Option<glib::SourceId>>,
     save_position: RefCell<Option<glib::SourceId>>,
@@ -72,6 +77,9 @@ impl Navigation {
             serial: Cell::new(0),
             changed: RefCell::default(),
             pending: RefCell::default(),
+            index_edit: Cell::new(0),
+            index_epoch: Cell::new(0),
+            indexing: Cell::new(false),
             update: RefCell::default(),
             refresh: RefCell::default(),
             save_position: RefCell::default(),
@@ -88,6 +96,8 @@ impl Navigation {
             }
         }
         self.monitors.borrow_mut().clear();
+        self.index_epoch.set(self.index_epoch.get() + 1);
+        self.indexing.set(false);
         self.pending.borrow_mut().clear();
         self.changed.borrow_mut().clear();
         self.index.replace(Index::default());
@@ -243,7 +253,6 @@ impl Editor {
         if self.navigation.serial.get() != serial {
             return;
         }
-        self.flush_index();
         self.navigation
             .index
             .borrow_mut()
@@ -378,24 +387,109 @@ impl Editor {
     }
 
     pub(super) fn queue_index_update(self: &Rc<Self>, path: &str) {
-        self.navigation.changed.borrow_mut().insert(path.into());
-        self.navigation.pending.borrow_mut().insert(path.into());
-        if self.navigation.update.borrow().is_some() {
+        let navigation = &self.navigation;
+        let edit = navigation.index_edit.get() + 1;
+        navigation.index_edit.set(edit);
+        navigation.changed.borrow_mut().insert(path.into());
+        navigation.pending.borrow_mut().insert(path.into(), edit);
+        self.schedule_index_update();
+    }
+
+    fn schedule_index_update(self: &Rc<Self>) {
+        let navigation = &self.navigation;
+        if navigation.indexing.get()
+            || navigation.update.borrow().is_some()
+            || navigation.pending.borrow().is_empty()
+        {
             return;
         }
         let weak = Rc::downgrade(self);
-        self.navigation
-            .update
-            .replace(Some(glib::timeout_add_local_once(
-                Duration::from_millis(125),
-                move || {
-                    if let Some(editor) = weak.upgrade() {
-                        editor.navigation.update.take();
-                        editor.flush_index();
-                        editor.update_outline();
-                    }
-                },
-            )));
+        navigation.update.replace(Some(glib::timeout_add_local_once(
+            Duration::from_millis(125),
+            move || {
+                if let Some(editor) = weak.upgrade() {
+                    editor.navigation.update.take();
+                    editor.parse_index_updates();
+                }
+            },
+        )));
+    }
+
+    fn parse_index_updates(self: &Rc<Self>) {
+        let copying = self.trace_previews.then(Instant::now);
+        let mut stamps = BTreeMap::new();
+        let mut texts = Vec::new();
+        let navigation = &self.navigation;
+        {
+            let workspace = self.workspace.borrow();
+            navigation.pending.borrow_mut().retain(|path, &mut stamp| {
+                let Some(document) = workspace.documents.get(path) else {
+                    return false;
+                };
+                stamps.insert(path.clone(), (stamp, document.buffer.clone()));
+                let text = if document.buffer.char_count() as usize > crate::project_index::MAX_FILE
+                {
+                    Default::default()
+                } else {
+                    source_text(&document.buffer)
+                };
+                texts.push((path.clone(), text));
+                true
+            });
+        }
+        if let Some(copying) = copying {
+            trace_interval(true, "gtk.index_snapshot", copying);
+        }
+        if texts.is_empty() {
+            return;
+        }
+        navigation.indexing.set(true);
+        let epoch = navigation.index_epoch.get();
+        let trace = self.trace_previews;
+        let parse = self.runtime.spawn_blocking(move || {
+            let started = Instant::now();
+            let mut index = Index::default();
+            for (path, text) in texts {
+                index.update(&path, &text);
+            }
+            trace_interval(trace, "editor.index_parse", started);
+            index
+        });
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = parse.await;
+            let Some(editor) = weak
+                .upgrade()
+                .filter(|editor| editor.navigation.index_epoch.get() == epoch)
+            else {
+                return;
+            };
+            let navigation = &editor.navigation;
+            navigation.indexing.set(false);
+            if let Ok(parsed) = result {
+                let applying = editor.trace_previews.then(Instant::now);
+                {
+                    let workspace = editor.workspace.borrow();
+                    let mut pending = navigation.pending.borrow_mut();
+                    navigation.index.borrow_mut().merge_updates(parsed, |path| {
+                        let (stamp, buffer) = &stamps[path];
+                        if pending.get(path) != Some(stamp) {
+                            return false;
+                        }
+                        pending.remove(path);
+                        workspace
+                            .documents
+                            .get(path)
+                            .is_some_and(|doc| &doc.buffer == buffer)
+                    });
+                }
+                editor.update_outline();
+                if let Some(applying) = applying {
+                    trace_interval(true, "gtk.index_apply", applying);
+                }
+                editor.schedule_index_update();
+            }
+        });
     }
 
     fn flush_index(&self) {
@@ -405,7 +499,7 @@ impl Editor {
         }
         let workspace = self.workspace.borrow();
         let mut index = self.navigation.index.borrow_mut();
-        for path in pending {
+        for (path, _) in pending {
             if let Some(doc) = workspace.documents.get(&path) {
                 index.update(&path, &source_text(&doc.buffer));
             }

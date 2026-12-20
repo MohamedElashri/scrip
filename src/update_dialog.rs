@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -7,7 +7,7 @@ use gtk::glib;
 use super::Editor;
 use crate::updates::{self, Installation, Version};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Update {
     Idle,
     Checking,
@@ -23,7 +23,7 @@ pub(super) struct Dialog {
     check: gtk::Button,
     install: gtk::Button,
     releases: gtk::LinkButton,
-    state: Cell<Update>,
+    state: RefCell<Update>,
     installation: Option<Installation>,
 }
 
@@ -106,7 +106,7 @@ impl Dialog {
             check,
             install,
             releases,
-            state: Cell::new(Update::Idle),
+            state: RefCell::new(Update::Idle),
             installation: Installation::discover(&glib::user_data_dir()),
         });
         dialog.set(Update::Idle, "Check for a newer stable release.");
@@ -124,7 +124,8 @@ impl Dialog {
             let dialog = Rc::downgrade(&dialog);
             move |_| {
                 if let (Some(dialog), Some(editor)) = (dialog.upgrade(), editor.upgrade()) {
-                    match dialog.state.get() {
+                    let state = dialog.state.borrow().clone();
+                    match state {
                         Update::Available(version) => dialog.install(&editor, version),
                         Update::Installed(version) => dialog.restart(&editor, version),
                         _ => (),
@@ -145,24 +146,23 @@ impl Dialog {
     }
 
     fn set(&self, state: Update, message: &str) {
-        self.state.set(state);
-        self.status.set_text(message);
         let busy = matches!(state, Update::Checking | Update::Installing);
+        let available = matches!(state, Update::Available(_));
+        let installed = matches!(state, Update::Installed(_));
+        self.state.replace(state);
+        self.status.set_text(message);
         self.spinner.set_visible(busy);
         self.spinner.set_spinning(busy);
         self.check.set_sensitive(!busy);
-        self.install.set_visible(
-            self.installation.is_some()
-                && matches!(state, Update::Available(_) | Update::Installed(_)),
-        );
         self.install
-            .set_label(if matches!(state, Update::Installed(_)) {
-                "Restart Scrip"
-            } else {
-                "Install and Restart"
-            });
+            .set_visible(self.installation.is_some() && (available || installed));
+        self.install.set_label(if installed {
+            "Restart Scrip"
+        } else {
+            "Install and Restart"
+        });
         self.releases
-            .set_visible(self.installation.is_none() && matches!(state, Update::Available(_)));
+            .set_visible(self.installation.is_none() && available);
     }
 
     fn check(self: &Rc<Self>, editor: &Rc<Editor>) {
@@ -170,7 +170,7 @@ impl Dialog {
             .installation
             .as_ref()
             .and_then(Installation::installed_version)
-            && version > Version::running()
+            && version > updates::running_version()
         {
             self.ready(version);
             return;
@@ -208,9 +208,10 @@ impl Dialog {
             Update::Installing,
             &format!("Downloading and installing Scrip {version}…"),
         );
+        let requested = version.clone();
         let task = editor
             .runtime
-            .spawn_blocking(move || installation.install(version));
+            .spawn_blocking(move || installation.install(requested));
         let dialog = Rc::downgrade(self);
         let editor = Rc::downgrade(editor);
         glib::spawn_future_local(async move {
@@ -223,7 +224,7 @@ impl Dialog {
             editor.installing_update.set(false);
             match result {
                 Ok(version) => {
-                    dialog.ready(version);
+                    dialog.ready(version.clone());
                     if dialog.window.is_visible() {
                         dialog.restart(&editor, version);
                     }
@@ -234,10 +235,8 @@ impl Dialog {
     }
 
     fn ready(&self, version: Version) {
-        self.set(
-            Update::Installed(version),
-            &format!("Scrip {version} is installed. Restart to finish."),
-        );
+        let message = format!("Scrip {version} is installed. Restart to finish.");
+        self.set(Update::Installed(version), &message);
     }
 
     fn restart(&self, editor: &Rc<Editor>, version: Version) {
